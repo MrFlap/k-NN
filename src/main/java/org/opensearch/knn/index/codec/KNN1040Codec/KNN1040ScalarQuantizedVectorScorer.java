@@ -16,9 +16,11 @@ import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.VectorUtil;
 import org.apache.lucene.util.hnsw.RandomVectorScorer;
 import org.apache.lucene.util.quantization.OptimizedScalarQuantizer;
+import org.opensearch.knn.common.featureflags.KNNFeatureFlags;
 import org.opensearch.knn.index.codec.scorer.PrefetchableFlatVectorScorer.PrefetchableRandomVectorScorer;
 import org.opensearch.knn.jni.SimdVectorComputeService;
 import org.opensearch.knn.memoryoptsearch.MemorySegmentAddressExtractorUtil;
+import org.opensearch.knn.memoryoptsearch.faiss.FlatVectorsScorerProvider;
 import org.opensearch.knn.memoryoptsearch.faiss.WrappedFloatVectorValues;
 
 import java.io.IOException;
@@ -86,6 +88,14 @@ public class KNN1040ScalarQuantizedVectorScorer extends Lucene104ScalarQuantized
         // as doc id.
         if (vectorValues instanceof WrappedFloatVectorValues) {
             vectorValues = WrappedFloatVectorValues.getBottomFloatVectorValues(vectorValues);
+        }
+
+        // Only Faiss SQ graph search passes this wrapper, so the flag cannot reach exact search or Lucene-engine SQ.
+        if (KNNFeatureFlags.isFaissSQFullPrecisionSearchEnabled() && vectorValues instanceof ScalarQuantizedFloatVectorValues sqValues) {
+            // The fp32 delegate is Lucene's ScalarQuantizedVectorValues, which hides the raw slice, so Lucene scores
+            // through vectorValue(ord) and half_float is decoded correctly (covered by the writer search test).
+            return FlatVectorsScorerProvider.getLucene99FlatVectorsScorer()
+                .getRandomVectorScorer(similarityFunction, sqValues.getFloatVectorValues(), target);
         }
 
         final QuantizedByteVectorValues quantizedByteVectorValues;

@@ -38,7 +38,8 @@ import java.util.function.Function;
  * <p>Write path:
  * <ol>
  *   <li>Flat vectors are written by Lucene's SQ flat writer (.vec + .veq/.vemq files)</li>
- *   <li>HNSW graph is built by native Faiss via {@link NativeIndexWriter} (.faiss file)</li>
+ *   <li>HNSW graph is built by native Faiss via {@link NativeIndexWriter} (.faiss file), always from 1-bit codes
+ *       (2/4-bit fields are re-quantized to 1-bit for the build; search still uses the stored codes)</li>
  * </ol>
  *
  * <p>No quantization training is needed — Lucene's flat format handles quantization internally.
@@ -130,9 +131,9 @@ class Faiss1040ScalarQuantizedKnnVectorsWriter extends AbstractNativeEnginesKnnV
      *
      * <p>The flat writer is flushed, finished, and closed before the native build so that
      * the .vec and .veb files are fully written and file handles released. The writer then
-     * opens a FlatVectorsReader to extract QuantizedByteVectorValues (via reflection on
-     * Lucene internals) and passes it to the build strategy. The reader is closed after
-     * the native build completes.
+     * opens a FlatVectorsReader, reads the 1-bit QuantizedByteVectorValues through Lucene's
+     * public Lucene104ScalarQuantizedVectorsReader API (re-quantizing 2/4-bit fields), and passes them to the
+     * build strategy. The reader is closed after the native build completes.
      */
     @Override
     public void flush(int maxDoc, Sorter.DocMap sortMap) throws IOException {
@@ -157,8 +158,9 @@ class Faiss1040ScalarQuantizedKnnVectorsWriter extends AbstractNativeEnginesKnnV
         // and pass it to the build strategy. The writer owns the reader lifecycle.
         final FlatVectorsReader flatVectorsReader = openFlatVectorsReader();
         try {
-            final QuantizedByteVectorValues quantizedValues = KNN1040ScalarQuantizedUtils.extractQuantizedByteVectorValues(
-                flatVectorsReader.getFloatVectorValues(fieldInfo.getName())
+            final QuantizedByteVectorValues quantizedValues = KNN1040ScalarQuantizedUtils.singleBitQuantizedValues(
+                flatVectorsReader,
+                fieldInfo
             );
             doFlush(
                 fieldInfo,
@@ -206,8 +208,9 @@ class Faiss1040ScalarQuantizedKnnVectorsWriter extends AbstractNativeEnginesKnnV
                 log.debug("No scalar-quantized vectors found for field [{}], skipping native build", fieldInfo.getName());
                 return null;
             }
-            final QuantizedByteVectorValues quantizedValues = KNN1040ScalarQuantizedUtils.extractQuantizedByteVectorValues(
-                floatVectorValues
+            final QuantizedByteVectorValues quantizedValues = KNN1040ScalarQuantizedUtils.singleBitQuantizedValues(
+                flatVectorsReader,
+                fieldInfo
             );
             doMergeOneField(
                 fieldInfo,

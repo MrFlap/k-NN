@@ -471,7 +471,8 @@ public class QuantizationStateCacheTests extends KNNTestCase {
             ImmutableSet.of(
                 QUANTIZATION_STATE_CACHE_SIZE_LIMIT_SETTING,
                 QUANTIZATION_STATE_CACHE_EXPIRY_TIME_MINUTES_SETTING,
-                KNNFeatureFlags.KNN_PREFETCH_ENABLED_SETTING
+                KNNFeatureFlags.KNN_PREFETCH_ENABLED_SETTING,
+                KNNFeatureFlags.KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED_SETTING
             )
         );
 
@@ -536,7 +537,8 @@ public class QuantizationStateCacheTests extends KNNTestCase {
             ImmutableSet.of(
                 QUANTIZATION_STATE_CACHE_SIZE_LIMIT_SETTING,
                 QUANTIZATION_STATE_CACHE_EXPIRY_TIME_MINUTES_SETTING,
-                KNNFeatureFlags.KNN_PREFETCH_ENABLED_SETTING
+                KNNFeatureFlags.KNN_PREFETCH_ENABLED_SETTING,
+                KNNFeatureFlags.KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED_SETTING
             )
         );
 

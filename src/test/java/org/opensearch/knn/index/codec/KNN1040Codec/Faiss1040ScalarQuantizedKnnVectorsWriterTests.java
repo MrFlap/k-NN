@@ -39,13 +39,32 @@ import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 import org.opensearch.knn.KNNTestCase;
 import org.opensearch.knn.common.KNNConstants;
+import org.opensearch.knn.index.codec.nativeindex.NativeIndexBuildStrategy;
 import org.opensearch.knn.index.codec.nativeindex.NativeIndexBuildStrategyFactory;
+import org.opensearch.common.settings.ClusterSettings;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.knn.common.featureflags.KNNFeatureFlags;
+import org.opensearch.knn.index.VectorDataType;
+import org.opensearch.knn.index.mapper.KNNVectorFieldMapper;
+import org.opensearch.knn.memoryoptsearch.faiss.FaissIdMapIndex;
+import org.opensearch.knn.memoryoptsearch.faiss.FaissIndex;
+import org.opensearch.knn.memoryoptsearch.faiss.binary.FaissBinaryHnswIndex;
+import org.apache.lucene.search.AcceptDocs;
+import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.TopKnnCollector;
+import org.apache.lucene.search.knn.KnnSearchStrategy;
+import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.store.MMapDirectory;
+import org.apache.lucene.util.quantization.QuantizedByteVectorValues;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.lucene.util.quantization.QuantizedByteVectorValues.ScalarEncoding.SINGLE_BIT_QUERY_NIBBLE;
 import static org.mockito.ArgumentMatchers.any;
@@ -65,16 +84,16 @@ public class Faiss1040ScalarQuantizedKnnVectorsWriterTests extends KNNTestCase {
     private static final int ALWAYS_BUILD_VECTOR_DATA_STRUCTURE_THRESHOLD = 0;
     private static final int NEVER_BUILD_VECTOR_DATA_STRUCTURE_THRESHOLD = -1;
     private static final int BELOW_VECTOR_DATA_STRUCTURE_THRESHOLD = 10_000;
-    private static final String PARAMETERS_JSON = "{"
+    private static final String PARAMETERS_JSON_TEMPLATE = "{"
         + "\"index_description\":\"BHNSW16,Flat\","
-        + "\"spaceType\":\"innerproduct\","
+        + "\"spaceType\":\"%s\","
         + "\"name\":\"hnsw\","
-        + "\"data_type\":\"float\","
+        + "\"data_type\":\"%s\","
         + "\"parameters\":{"
         + "\"ef_search\":256,"
         + "\"ef_construction\":256,"
         + "\"m\":16,"
-        + "\"encoder\":{\"name\":\"sq\",\"bits\":1}"
+        + "\"encoder\":{\"name\":\"sq\",\"bits\":%d}"
         + "}"
         + "}";
 
@@ -455,38 +474,8 @@ public class Faiss1040ScalarQuantizedKnnVectorsWriterTests extends KNNTestCase {
             }
 
             // Step 2: Build MergeState
-            final MergeState.DocMap[] docMaps = new MergeState.DocMap[numSegments];
-            final int[] maxDocs = new int[numSegments];
-            final FieldInfos[] perSegFieldInfos = new FieldInfos[numSegments];
-            int docBase = 0;
-            for (int s = 0; s < numSegments; s++) {
-                final int base = docBase;
-                docMaps[s] = docID -> base + docID;
-                maxDocs[s] = vectorsPerSegment;
-                perSegFieldInfos[s] = fieldInfos;
-                docBase += vectorsPerSegment;
-            }
-
             final SegmentInfo mergedSegInfo = createSegmentInfo(directory, "_merged", totalVectors);
-            final MergeState mergeState = new MergeState(
-                docMaps,
-                mergedSegInfo,
-                fieldInfos,
-                null,
-                null,
-                null,
-                null,
-                perSegFieldInfos,
-                new org.apache.lucene.util.Bits[numSegments],
-                null,
-                null,
-                readers,
-                maxDocs,
-                InfoStream.NO_OUTPUT,
-                Runnable::run,
-                false,
-                null
-            );
+            final MergeState mergeState = newMergeState(mergedSegInfo, fieldInfos, readers, vectorsPerSegment);
 
             // Step 3: Merge
             final SegmentWriteState mergedWriteState = new SegmentWriteState(
@@ -723,6 +712,190 @@ public class Faiss1040ScalarQuantizedKnnVectorsWriterTests extends KNNTestCase {
             // The segment's vectors must be scoreable, not just present on disk.
             assertSegmentScoreable(format, directory, writeState, fi, vectors[0], numVectors);
         }
+    }
+
+    // ===================== 1-bit graph for multi-bit fields =====================
+
+    /**
+     * A 2/4-bit field's native graph must be built from 1-bit codes, the same codes a 1-bit field stores, on both
+     * flush and merge. The .veq keeps the field's own bit width and no 1-bit files are persisted. The build
+     * strategy is stubbed to capture its input, so this runs without the native library.
+     */
+    @SneakyThrows
+    public void testFlushAndMerge_whenMultiBitField_thenGraphBuiltFromOneBitCodes() {
+        final int numVectors = 6;
+        final float[][] vectors = generateRandomVectors(numVectors, DIMENSION);
+        final List<byte[]> oneBitFieldCodes = new ArrayList<>();
+        final List<String> oneBitFieldFiles;
+        try (Directory directory = newDirectory()) {
+            final FieldInfo oneBitField = createRealFieldInfo(1, VectorDataType.FLOAT, VectorSimilarityFunction.EUCLIDEAN);
+            flushCapturingGraphCodes(directory, "_0", oneBitField, vectors, oneBitFieldCodes);
+            oneBitFieldFiles = segmentFiles(directory, "_0");
+        }
+
+        for (int bits : new int[] { 2, 4 }) {
+            final FieldInfo fi = createRealFieldInfo(bits, VectorDataType.FLOAT, VectorSimilarityFunction.EUCLIDEAN);
+            final FieldInfos fieldInfos = new FieldInfos(new FieldInfo[] { fi });
+            try (Directory directory = newDirectory()) {
+                // Flush: the graph input equals the 1-bit field's stored codes.
+                final List<byte[]> flushCodes = new ArrayList<>();
+                final SegmentWriteState seg0 = flushCapturingGraphCodes(directory, "_0", fi, vectors, flushCodes);
+                assertEquals(oneBitFieldCodes.size(), flushCodes.size());
+                for (int ord = 0; ord < numVectors; ord++) {
+                    assertArrayEquals("bits=" + bits + " ord=" + ord, oneBitFieldCodes.get(ord), flushCodes.get(ord));
+                }
+                assertEquals("bits=" + bits + ": no 1-bit files may be persisted", oneBitFieldFiles, segmentFiles(directory, "_0"));
+
+                // Merge: the graph input is 1-bit for every merged vector.
+                final SegmentWriteState seg1 = flushCapturingGraphCodes(directory, "_1", fi, vectors, new ArrayList<>());
+                final Faiss1040ScalarQuantizedKnnVectorsFormat sourceFormat = new Faiss1040ScalarQuantizedKnnVectorsFormat(
+                    NEVER_BUILD_VECTOR_DATA_STRUCTURE_THRESHOLD,
+                    new NativeIndexBuildStrategyFactory()
+                );
+                final List<byte[]> mergeCodes = new ArrayList<>();
+                final SegmentWriteState merged = createWriteState(directory, "_merged", 2 * numVectors);
+                try (
+                    KnnVectorsReader reader0 = sourceFormat.fieldsReader(readState(directory, seg0, fieldInfos));
+                    KnnVectorsReader reader1 = sourceFormat.fieldsReader(readState(directory, seg1, fieldInfos));
+                    KnnVectorsWriter mergedWriter = new Faiss1040ScalarQuantizedKnnVectorsFormat(
+                        ALWAYS_BUILD_VECTOR_DATA_STRUCTURE_THRESHOLD,
+                        capturingGraphCodesFactory(mergeCodes)
+                    ).fieldsWriter(merged)
+                ) {
+                    final KnnVectorsReader[] readers = { reader0, reader1 };
+                    mergedWriter.mergeOneField(fi, newMergeState(merged.segmentInfo, fieldInfos, readers, numVectors));
+                    mergedWriter.finish();
+                }
+                assertEquals(2 * numVectors, mergeCodes.size());
+                for (byte[] code : mergeCodes) {
+                    assertEquals(oneBitFieldCodes.get(0).length, code.length);
+                }
+
+                // The stored codes keep the field's own width; only the graph input was 1-bit.
+                try (KnnVectorsReader mergedReader = sourceFormat.fieldsReader(readState(directory, merged, fieldInfos))) {
+                    final ScalarQuantizedFloatVectorValues stored = (ScalarQuantizedFloatVectorValues) mergedReader.getFloatVectorValues(
+                        FIELD_NAME
+                    );
+                    assertEquals(ScalarEncodingResolver.forDocBits(bits), stored.getQuantizedVectorValues().getScalarEncoding());
+                }
+            }
+        }
+    }
+
+    /**
+     * End to end with the native library: 2/4-bit float and 4-bit half_float fields get a 1-bit graph whose .faiss
+     * file holds no vectors. The graph is searchable with the stored codes, and with the full-precision flag on it
+     * is searched with the raw vectors, which for half_float must be scored as FP16, not misread as fp32.
+     */
+    public void testSearch_whenMultiBitField_thenOneBitGraphSearchesStoredCodesAndFullPrecision() {
+        assertOneBitGraphSearch(2, VectorDataType.FLOAT);
+        assertOneBitGraphSearch(4, VectorDataType.FLOAT);
+        assertOneBitGraphSearch(4, VectorDataType.HALF_FLOAT);
+    }
+
+    @SneakyThrows
+    private void assertOneBitGraphSearch(int bits, VectorDataType dataType) {
+        final String label = "bits=" + bits + " " + dataType.getValue();
+        final int numVectors = 50;
+        final int k = 10;
+        final float[][] vectors = generateRandomVectors(numVectors, DIMENSION);
+        final FieldInfo fi = createRealFieldInfo(bits, dataType, VectorSimilarityFunction.EUCLIDEAN);
+        final Faiss1040ScalarQuantizedKnnVectorsFormat format = dataType == VectorDataType.HALF_FLOAT
+            ? new Faiss1040HalfFloatScalarQuantizedKnnVectorsFormat(
+                ALWAYS_BUILD_VECTOR_DATA_STRUCTURE_THRESHOLD,
+                new NativeIndexBuildStrategyFactory()
+            )
+            : new Faiss1040ScalarQuantizedKnnVectorsFormat(
+                ALWAYS_BUILD_VECTOR_DATA_STRUCTURE_THRESHOLD,
+                new NativeIndexBuildStrategyFactory()
+            );
+
+        // MMap, so half_float raw vectors are exposed as memory segments: the case where FP16 could be read as fp32.
+        try (Directory directory = new MMapDirectory(createTempDir())) {
+            final SegmentWriteState writeState = createWriteState(directory, "_0", numVectors);
+            flushVectors(format, writeState, fi, vectors);
+            writeState.segmentInfo.setFiles(Set.copyOf(segmentFiles(directory, "_0")));
+
+            final String faissFile = segmentFiles(directory, "_0").stream().filter(f -> f.endsWith(".faiss")).findFirst().orElseThrow();
+            try (IndexInput input = directory.openInput(faissFile, IOContext.DEFAULT)) {
+                final FaissIndex graph = ((FaissIdMapIndex) FaissIndex.load(input)).getNestedIndex();
+                assertNull(label + ": .faiss must hold only the graph, not the 1-bit codes", ((FaissBinaryHnswIndex) graph).getStorage());
+            }
+
+            try (KnnVectorsReader reader = format.fieldsReader(readState(directory, writeState, new FieldInfos(new FieldInfo[] { fi })))) {
+                for (int doc = 0; doc < numVectors; doc++) {
+                    final int target = doc;
+                    assertTrue(
+                        label + ": doc " + doc + " must be in its own top " + k,
+                        Arrays.stream(search(reader, vectors[doc], k, numVectors)).anyMatch(hit -> hit.doc == target)
+                    );
+                }
+
+                setFullPrecisionSearch(true);
+                try {
+                    for (int doc = 0; doc < numVectors; doc++) {
+                        final ScoreDoc top = search(reader, vectors[doc], k, numVectors)[0];
+                        assertEquals(label + ": full-precision top hit", doc, top.doc);
+                        // L2 score of a vector against itself is 1 / (1 + 0); half_float only loses FP16 rounding.
+                        assertEquals(label + ": full-precision self score", 1f, top.score, 1e-3f);
+                    }
+                } finally {
+                    setFullPrecisionSearch(false);
+                }
+            }
+        }
+    }
+
+    /** Flushes one segment through a writer whose graph build only records the codes it is handed. */
+    private SegmentWriteState flushCapturingGraphCodes(
+        Directory directory,
+        String segName,
+        FieldInfo fi,
+        float[][] vectors,
+        List<byte[]> codes
+    ) throws IOException {
+        final SegmentWriteState writeState = createWriteState(directory, segName, vectors.length);
+        flushVectors(
+            new Faiss1040ScalarQuantizedKnnVectorsFormat(ALWAYS_BUILD_VECTOR_DATA_STRUCTURE_THRESHOLD, capturingGraphCodesFactory(codes)),
+            writeState,
+            fi,
+            vectors
+        );
+        return writeState;
+    }
+
+    private static NativeIndexBuildStrategyFactory capturingGraphCodesFactory(List<byte[]> codes) throws IOException {
+        final NativeIndexBuildStrategy strategy = params -> {
+            final QuantizedByteVectorValues values = params.getQuantizedByteVectorValues();
+            assertEquals(SINGLE_BIT_QUERY_NIBBLE, values.getScalarEncoding());
+            for (int ord = 0; ord < values.size(); ord++) {
+                codes.add(values.vectorValue(ord).clone());
+            }
+        };
+        final NativeIndexBuildStrategyFactory factory = mock(NativeIndexBuildStrategyFactory.class);
+        when(factory.getBuildStrategy(any(), anyInt(), any())).thenReturn(strategy);
+        return factory;
+    }
+
+    private static SegmentReadState readState(Directory directory, SegmentWriteState writeState, FieldInfos fieldInfos) {
+        return new SegmentReadState(directory, writeState.segmentInfo, fieldInfos, IOContext.DEFAULT, FIELD_NAME);
+    }
+
+    private static List<String> segmentFiles(Directory directory, String segName) throws IOException {
+        return Arrays.stream(directory.listAll()).filter(f -> belongsToSegment(f, segName)).toList();
+    }
+
+    private static ScoreDoc[] search(KnnVectorsReader reader, float[] query, int k, int numDocs) throws IOException {
+        final TopKnnCollector collector = new TopKnnCollector(k, Integer.MAX_VALUE, KnnSearchStrategy.Hnsw.DEFAULT);
+        reader.search(FIELD_NAME, query, collector, AcceptDocs.fromLiveDocs(null, numDocs));
+        return collector.topDocs().scoreDocs;
+    }
+
+    private static void setFullPrecisionSearch(boolean enabled) {
+        final Settings settings = Settings.builder()
+            .put(KNNFeatureFlags.KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED_SETTING.getKey(), enabled)
+            .build();
+        KNNFeatureFlags.initialize(new ClusterSettings(settings, Set.copyOf(KNNFeatureFlags.getFeatureFlags())));
     }
 
     // Merge combinations. mergeOneField reads only the flat .vec/.veq from the source segments (never the
@@ -967,38 +1140,8 @@ public class Faiss1040ScalarQuantizedKnnVectorsWriterTests extends KNNTestCase {
                 );
             }
 
-            final MergeState.DocMap[] docMaps = new MergeState.DocMap[numSegments];
-            final int[] maxDocs = new int[numSegments];
-            final FieldInfos[] perSegFieldInfos = new FieldInfos[numSegments];
-            int docBase = 0;
-            for (int s = 0; s < numSegments; s++) {
-                final int base = docBase;
-                docMaps[s] = docID -> base + docID;
-                maxDocs[s] = vectorsPerSegment;
-                perSegFieldInfos[s] = fieldInfos;
-                docBase += vectorsPerSegment;
-            }
-
             final SegmentInfo mergedSegInfo = createSegmentInfo(directory, "_merged", totalVectors);
-            final MergeState mergeState = new MergeState(
-                docMaps,
-                mergedSegInfo,
-                fieldInfos,
-                null,
-                null,
-                null,
-                null,
-                perSegFieldInfos,
-                new org.apache.lucene.util.Bits[numSegments],
-                null,
-                null,
-                readers,
-                maxDocs,
-                InfoStream.NO_OUTPUT,
-                Runnable::run,
-                false,
-                null
-            );
+            final MergeState mergeState = newMergeState(mergedSegInfo, fieldInfos, readers, vectorsPerSegment);
 
             final SegmentWriteState mergedWriteState = new SegmentWriteState(
                 InfoStream.NO_OUTPUT,
@@ -1034,6 +1177,44 @@ public class Faiss1040ScalarQuantizedKnnVectorsWriterTests extends KNNTestCase {
         }
     }
 
+    /** Builds a MergeState over equally sized source segments, laid out back to back. */
+    private static MergeState newMergeState(
+        SegmentInfo mergedSegInfo,
+        FieldInfos fieldInfos,
+        KnnVectorsReader[] readers,
+        int vectorsPerSegment
+    ) {
+        final int numSegments = readers.length;
+        final MergeState.DocMap[] docMaps = new MergeState.DocMap[numSegments];
+        final int[] maxDocs = new int[numSegments];
+        final FieldInfos[] perSegFieldInfos = new FieldInfos[numSegments];
+        for (int s = 0; s < numSegments; s++) {
+            final int base = s * vectorsPerSegment;
+            docMaps[s] = docID -> base + docID;
+            maxDocs[s] = vectorsPerSegment;
+            perSegFieldInfos[s] = fieldInfos;
+        }
+        return new MergeState(
+            docMaps,
+            mergedSegInfo,
+            fieldInfos,
+            null,
+            null,
+            null,
+            null,
+            perSegFieldInfos,
+            new org.apache.lucene.util.Bits[numSegments],
+            null,
+            null,
+            readers,
+            maxDocs,
+            InfoStream.NO_OUTPUT,
+            Runnable::run,
+            false,
+            null
+        );
+    }
+
     /** Creates a mock FieldInfo for unit tests that don't need real Lucene I/O. */
     @SneakyThrows
     private FieldInfo mockFieldInfo(int fieldNumber) {
@@ -1053,6 +1234,11 @@ public class Faiss1040ScalarQuantizedKnnVectorsWriterTests extends KNNTestCase {
 
     /** Creates a real FieldInfo with all required attributes for integration tests. */
     private FieldInfo createRealFieldInfo() {
+        return createRealFieldInfo(1, VectorDataType.FLOAT, VectorSimilarityFunction.MAXIMUM_INNER_PRODUCT);
+    }
+
+    private FieldInfo createRealFieldInfo(int bits, VectorDataType dataType, VectorSimilarityFunction similarity) {
+        final String spaceType = similarity == VectorSimilarityFunction.EUCLIDEAN ? "l2" : "innerproduct";
         return new FieldInfo(
             FIELD_NAME,
             0,
@@ -1065,20 +1251,22 @@ public class Faiss1040ScalarQuantizedKnnVectorsWriterTests extends KNNTestCase {
             -1,
             Map.of(
                 KNNConstants.PARAMETERS,
-                PARAMETERS_JSON,
+                String.format(Locale.ROOT, PARAMETERS_JSON_TEMPLATE, spaceType, dataType.getValue(), bits),
                 KNNConstants.VECTOR_DATA_TYPE_FIELD,
-                "float",
+                dataType.getValue(),
                 KNNConstants.KNN_ENGINE,
                 "faiss",
                 KNNConstants.SQ_CONFIG,
-                "bits=1"
+                "bits=" + bits,
+                KNNVectorFieldMapper.KNN_FIELD,
+                "true"
             ),
             0,
             0,
             0,
             DIMENSION,
             VectorEncoding.FLOAT32,
-            VectorSimilarityFunction.MAXIMUM_INNER_PRODUCT,
+            similarity,
             false,
             false
         );

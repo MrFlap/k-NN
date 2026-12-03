@@ -29,6 +29,7 @@ public class KNNFeatureFlags {
     private static final String KNN_FORCE_EVICT_CACHE_ENABLED = "knn.feature.cache.force_evict.enabled";
     private static final String KNN_PREFETCH_ENABLED = "knn.feature.prefetch.enabled";
     private static final boolean KNN_PREFETCH_ENABLED_DEFAULT_VALUE = true;
+    private static final String KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED = "knn.feature.faiss_sq.full_precision_search.enabled";
 
     @VisibleForTesting
     public static final Setting<Boolean> KNN_FORCE_EVICT_CACHE_ENABLED_SETTING = Setting.boolSetting(
@@ -46,6 +47,20 @@ public class KNNFeatureFlags {
     );
 
     /**
+     * When true, Faiss SQ memory-optimized search traverses the HNSW graph with the full-precision .vec vectors instead of
+     * the stored quantized codes. Applies per query, so flipping it needs no reindex.
+     */
+    public static final Setting<Boolean> KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED_SETTING = Setting.boolSetting(
+        KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED,
+        false,
+        NodeScope,
+        Dynamic
+    );
+
+    // Read once per query on the search path, so cached like prefetchEnabled.
+    private static volatile boolean faissSQFullPrecisionSearchEnabled = false;
+
+    /**
      * Cached value of {@link #KNN_PREFETCH_ENABLED_SETTING}. {@link #isPrefetchEnabled()} is called once per bulkScore batch in
      * both ANN and exact search, so it must be a plain field read rather than a cluster settings lookup. The value is seeded
      * from the node settings and kept in sync with dynamic cluster setting updates by {@link #initialize(ClusterSettings)}.
@@ -61,6 +76,11 @@ public class KNNFeatureFlags {
     public static void initialize(final ClusterSettings clusterSettings) {
         prefetchEnabled = clusterSettings.get(KNN_PREFETCH_ENABLED_SETTING);
         clusterSettings.addSettingsUpdateConsumer(KNN_PREFETCH_ENABLED_SETTING, newValue -> prefetchEnabled = newValue);
+        faissSQFullPrecisionSearchEnabled = clusterSettings.get(KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED_SETTING);
+        clusterSettings.addSettingsUpdateConsumer(
+            KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED_SETTING,
+            newValue -> faissSQFullPrecisionSearchEnabled = newValue
+        );
     }
 
     /**
@@ -68,7 +88,11 @@ public class KNNFeatureFlags {
      * @return List of Feature flag settings
      */
     public static List<Setting<?>> getFeatureFlags() {
-        return ImmutableList.of(KNN_FORCE_EVICT_CACHE_ENABLED_SETTING, KNN_PREFETCH_ENABLED_SETTING);
+        return ImmutableList.of(
+            KNN_FORCE_EVICT_CACHE_ENABLED_SETTING,
+            KNN_PREFETCH_ENABLED_SETTING,
+            KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED_SETTING
+        );
     }
 
     /**
@@ -94,5 +118,12 @@ public class KNNFeatureFlags {
      */
     public static boolean isPrefetchEnabled() {
         return prefetchEnabled;
+    }
+
+    /**
+     * @return true if Faiss SQ graph search should score with full-precision vectors instead of quantized codes
+     */
+    public static boolean isFaissSQFullPrecisionSearchEnabled() {
+        return faissSQFullPrecisionSearchEnabled;
     }
 }

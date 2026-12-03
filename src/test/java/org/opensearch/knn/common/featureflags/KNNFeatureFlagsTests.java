@@ -16,8 +16,10 @@ import static org.mockito.Mockito.when;
 import java.util.List;
 import java.util.Set;
 
+import static org.opensearch.knn.common.featureflags.KNNFeatureFlags.KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED_SETTING;
 import static org.opensearch.knn.common.featureflags.KNNFeatureFlags.KNN_FORCE_EVICT_CACHE_ENABLED_SETTING;
 import static org.opensearch.knn.common.featureflags.KNNFeatureFlags.KNN_PREFETCH_ENABLED_SETTING;
+import static org.opensearch.knn.common.featureflags.KNNFeatureFlags.isFaissSQFullPrecisionSearchEnabled;
 import static org.opensearch.knn.common.featureflags.KNNFeatureFlags.isForceEvictCacheEnabled;
 import static org.opensearch.knn.common.featureflags.KNNFeatureFlags.isPrefetchEnabled;
 import static org.opensearch.knn.common.featureflags.KNNFeatureFlags.getFeatureFlags;
@@ -88,7 +90,7 @@ public class KNNFeatureFlagsTests extends KNNTestCase {
     }
 
     private static ClusterSettings newClusterSettings(final Settings nodeSettings) {
-        return new ClusterSettings(nodeSettings, Set.of(KNN_PREFETCH_ENABLED_SETTING));
+        return new ClusterSettings(nodeSettings, Set.copyOf(getFeatureFlags()));
     }
 
     private static void resetPrefetchEnabled() {
@@ -97,9 +99,28 @@ public class KNNFeatureFlagsTests extends KNNTestCase {
 
     public void testGetFeatureFlags() {
         List<Setting<?>> flags = getFeatureFlags();
-        assertEquals(2, flags.size());
+        assertEquals(3, flags.size());
         assertTrue(flags.contains(KNN_FORCE_EVICT_CACHE_ENABLED_SETTING));
         assertTrue(flags.contains(KNN_PREFETCH_ENABLED_SETTING));
+        assertTrue(flags.contains(KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED_SETTING));
+    }
+
+    public void testIsFaissSQFullPrecisionSearchEnabled_whenClusterSettingUpdated_thenCachedValueUpdated() {
+        try {
+            final ClusterSettings realClusterSettings = newClusterSettings(Settings.EMPTY);
+            KNNFeatureFlags.initialize(realClusterSettings);
+            assertFalse(isFaissSQFullPrecisionSearchEnabled());
+
+            realClusterSettings.applySettings(
+                Settings.builder().put(KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED_SETTING.getKey(), true).build()
+            );
+            assertTrue(isFaissSQFullPrecisionSearchEnabled());
+
+            realClusterSettings.applySettings(Settings.EMPTY);
+            assertFalse(isFaissSQFullPrecisionSearchEnabled());
+        } finally {
+            resetPrefetchEnabled();
+        }
     }
 
     public void testGetFeatureFlagsWhichRebuildsCache() {

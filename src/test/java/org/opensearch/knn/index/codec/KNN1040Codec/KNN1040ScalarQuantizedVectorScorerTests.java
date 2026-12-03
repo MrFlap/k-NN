@@ -10,6 +10,7 @@ import lombok.extern.log4j.Log4j2;
 import org.apache.lucene.util.quantization.QuantizedByteVectorValues.ScalarEncoding;
 import org.apache.lucene.util.quantization.QuantizedByteVectorValues;
 import org.apache.lucene.codecs.hnsw.FlatVectorsScorer;
+import org.apache.lucene.index.FloatVectorValues;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
@@ -18,10 +19,15 @@ import org.apache.lucene.util.hnsw.RandomVectorScorer;
 import org.apache.lucene.util.quantization.OptimizedScalarQuantizer;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.opensearch.common.settings.ClusterSettings;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.knn.KNNTestCase;
+import org.opensearch.knn.common.featureflags.KNNFeatureFlags;
 import org.opensearch.knn.memoryoptsearch.MemorySegmentAddressExtractorUtil;
 
 import java.io.IOException;
+import java.util.List;
+import java.util.Set;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyByte;
@@ -236,6 +242,32 @@ public class KNN1040ScalarQuantizedVectorScorerTests extends KNNTestCase {
                 "Exception message should mention the unsupported encoding, was: " + ex.getMessage(),
                 ex.getMessage().contains("Unsupported SQ scalar encoding") && ex.getMessage().contains("UNSIGNED_BYTE")
             );
+        }
+    }
+
+    @SneakyThrows
+    public void testGetRandomVectorScorer_whenFullPrecisionSearchEnabled_thenScoresFp32Vectors() {
+        final List<float[]> vectors = List.of(new float[] { 1f, 2f, 3f, 4f }, new float[] { -1f, 0.5f, 0f, 2f });
+        final float[] target = new float[] { 0.5f, 1f, -1f, 3f };
+        final QuantizedByteVectorValues quantized = mock(QuantizedByteVectorValues.class);
+        final ScalarQuantizedFloatVectorValues sqValues = new ScalarQuantizedFloatVectorValues(
+            FloatVectorValues.fromFloats(vectors, 4),
+            quantized
+        );
+        final ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, Set.copyOf(KNNFeatureFlags.getFeatureFlags()));
+        try {
+            KNNFeatureFlags.initialize(clusterSettings);
+            clusterSettings.applySettings(
+                Settings.builder().put(KNNFeatureFlags.KNN_FAISS_SQ_FULL_PRECISION_SEARCH_ENABLED_SETTING.getKey(), true).build()
+            );
+
+            final RandomVectorScorer fp32Scorer = new KNN1040ScalarQuantizedVectorScorer(mock(FlatVectorsScorer.class))
+                .getRandomVectorScorer(VectorSimilarityFunction.EUCLIDEAN, sqValues, target);
+            for (int ord = 0; ord < vectors.size(); ord++) {
+                assertEquals(VectorSimilarityFunction.EUCLIDEAN.compare(target, vectors.get(ord)), fp32Scorer.score(ord), 0f);
+            }
+        } finally {
+            KNNFeatureFlags.initialize(new ClusterSettings(Settings.EMPTY, Set.copyOf(KNNFeatureFlags.getFeatureFlags())));
         }
     }
 }

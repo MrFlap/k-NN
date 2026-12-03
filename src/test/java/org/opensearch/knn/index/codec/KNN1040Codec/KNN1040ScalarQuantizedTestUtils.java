@@ -60,6 +60,17 @@ final class KNN1040ScalarQuantizedTestUtils {
         int bits,
         Random random
     ) throws Exception {
+        return writeQuantizedVectors(dir, segmentName, format, bits, VectorSimilarityFunction.EUCLIDEAN, random);
+    }
+
+    static SegmentReadState writeQuantizedVectors(
+        MMapDirectory dir,
+        String segmentName,
+        KNN1040ScalarQuantizedVectorsFormat format,
+        int bits,
+        VectorSimilarityFunction similarityFunction,
+        Random random
+    ) throws Exception {
         // Set SQ_CONFIG so Faiss1040ScalarQuantizedKnnVectorsFormat can resolve the per-field
         // encoding at fieldsReader() / addField() time.
         final Map<String, String> attributes = Map.of(SQ_CONFIG, SQConfigParser.toCsv(SQConfig.builder().bits(bits).build()));
@@ -79,7 +90,7 @@ final class KNN1040ScalarQuantizedTestUtils {
             0,
             DIMENSION,
             VectorEncoding.FLOAT32,
-            VectorSimilarityFunction.EUCLIDEAN,
+            similarityFunction,
             false,
             false
         );
