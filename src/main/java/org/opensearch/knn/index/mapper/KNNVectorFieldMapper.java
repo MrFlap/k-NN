@@ -41,6 +41,7 @@ import org.opensearch.index.mapper.Mapper;
 import org.opensearch.index.mapper.MapperParsingException;
 import org.opensearch.index.mapper.ParametrizedFieldMapper;
 import org.opensearch.index.mapper.ParseContext;
+import org.opensearch.index.mapper.extrasource.FloatArrayValue;
 import org.opensearch.knn.common.KNNConstants;
 import org.opensearch.knn.index.DerivedKnnByteVectorField;
 import org.opensearch.knn.index.DerivedKnnFloatVectorField;
@@ -731,6 +732,15 @@ public abstract class KNNVectorFieldMapper extends ParametrizedFieldMapper {
         parseCreateField(context, fieldType().getKnnMappingConfig().getDimension(), fieldType().getVectorDataType());
     }
 
+    /**
+     * Float vectors may arrive as extra field values, outside _source (e.g. packed little-endian floats in a gRPC bulk
+     * request), which skips parsing them as JSON.
+     */
+    @Override
+    public boolean supportsExtraFieldValues() {
+        return VectorDataType.FLOAT == vectorDataType || VectorDataType.HALF_FLOAT == vectorDataType;
+    }
+
     private Field createVectorField(float[] vectorValue, boolean isDerivedEnabled) {
         if (useLuceneBasedVectorField) {
             return new DerivedKnnFloatVectorField(name(), vectorValue, fieldType, isDerivedEnabled);
@@ -920,6 +930,18 @@ public abstract class KNNVectorFieldMapper extends ParametrizedFieldMapper {
 
         PerDimensionValidator perDimensionValidator = getPerDimensionValidator();
         PerDimensionProcessor perDimensionProcessor = getPerDimensionProcessor();
+
+        FloatArrayValue extraValue = context.parseExternalValue(FloatArrayValue.class);
+        if (extraValue != null) {
+            validateVectorDimension(dimension, extraValue.dimension(), vectorDataType);
+            // a new array: the request's own one is forwarded to replicas, and the transforms below work in place
+            final float[] array = new float[extraValue.dimension()];
+            for (int idx = 0; idx < array.length; idx++) {
+                array[idx] = perDimensionProcessor.process(extraValue.get(idx));
+                perDimensionValidator.validate(array[idx]);
+            }
+            return Optional.of(array);
+        }
 
         ArrayList<Float> vector = new ArrayList<>();
         XContentParser.Token token = context.parser().currentToken();

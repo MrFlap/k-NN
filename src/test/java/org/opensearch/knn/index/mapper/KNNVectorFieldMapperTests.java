@@ -40,6 +40,7 @@ import org.opensearch.index.mapper.Mapper;
 import org.opensearch.index.mapper.MapperParsingException;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.ParseContext;
+import org.opensearch.index.mapper.extrasource.FloatArrayValue;
 import org.opensearch.knn.KNNTestCase;
 import org.opensearch.knn.common.KNNConstants;
 import org.opensearch.knn.index.SpaceType;
@@ -3592,6 +3593,33 @@ public class KNNVectorFieldMapperTests extends KNNTestCase {
         Optional<byte[]> binaryResult = binaryMapper.getBytesFromContext(binaryCtx, binaryDimension, VectorDataType.BINARY);
         assertTrue("Binary base64 should parse", binaryResult.isPresent());
         assertArrayEquals(expectedBinary, binaryResult.get());
+    }
+
+    public void testExtraFieldValues_floatVector_parsesIntoNewArray() throws IOException {
+        EngineFieldMapper floatMapper = createFieldMapperForBase64Test(VectorDataType.FLOAT, TEST_DIMENSION);
+        assertTrue(floatMapper.supportsExtraFieldValues());
+        assertFalse(createFieldMapperForBase64Test(VectorDataType.BYTE, TEST_DIMENSION).supportsExtraFieldValues());
+
+        java.nio.ByteBuffer packed = java.nio.ByteBuffer.allocate(TEST_VECTOR.length * Float.BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        packed.asFloatBuffer().put(TEST_VECTOR);
+        for (FloatArrayValue value : List.of(
+            FloatArrayValue.fromPackedArray(packed.array(), TEST_DIMENSION),
+            FloatArrayValue.fromFloatArray(TEST_VECTOR.clone())
+        )) {
+            Optional<float[]> result = floatMapper.getFloatsFromContext(createParseContextForExtraValue(value), TEST_DIMENSION);
+            assertTrue(result.isPresent());
+            assertArrayEquals(TEST_VECTOR, result.get(), 0.0f);
+            assertNotSame("the request keeps its own values", value.asFloatArray(), result.get());
+        }
+
+        ParseContext wrongDimension = createParseContextForExtraValue(FloatArrayValue.fromFloatArray(new float[] { 1f }));
+        expectThrows(IllegalArgumentException.class, () -> floatMapper.getFloatsFromContext(wrongDimension, TEST_DIMENSION));
+    }
+
+    private ParseContext createParseContextForExtraValue(FloatArrayValue value) {
+        ParseContext parseContext = createParseContextForBase64("");
+        when(parseContext.parseExternalValue(FloatArrayValue.class)).thenReturn(value);
+        return parseContext;
     }
 
     public void testBase64Indexing_invalidInput_throwsException() throws IOException {
