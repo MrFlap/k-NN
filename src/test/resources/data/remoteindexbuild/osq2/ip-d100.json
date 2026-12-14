@@ -1,0 +1,1 @@
+{"n": 64, "d": 100, "similarity": "MAXIMUM_INNER_PRODUCT", "bits": 2, "iters": 0, "lambda": 0.1, "dims_padded": 128, "code_bytes": 32, "record_bytes": 48, "centroid_dp": 0.0061180885, "lucene": "10.6.1"}

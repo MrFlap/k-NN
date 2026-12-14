@@ -121,6 +121,7 @@ public class KNNSettings {
     public static final String KNN_REMOTE_BUILD_CLIENT_TIMEOUT = "knn.remote_index_build.client.timeout";
     public static final String KNN_REMOTE_BUILD_SERVICE_USERNAME = "knn.remote_index_build.service.username";
     public static final String KNN_REMOTE_BUILD_SERVICE_PASSWORD = "knn.remote_index_build.service.password";
+    public static final String KNN_REMOTE_BUILD_VECTOR_ENCODING = "knn.remote_index_build.vector_encoding";
     public static final String INDEX_KNN_FAISS_EFFICIENT_FILTER_DISABLE_EXACT_SEARCH =
         "index.knn.faiss.efficient_filter.disable_exact_search";
     // Cluster-level opt-in flag for the dynamic knn_vector mapping feature (auto-inference and the
@@ -510,6 +511,25 @@ public class KNNSettings {
     );
 
     /**
+     * How float vectors are encoded in the remote build upload: {@code float} (raw fp32, the default) or {@code osq2}
+     * (2-bit optimized scalar quantization codes, used only for eligible fields, see RemoteIndexBuildStrategy).
+     */
+    public static final Setting<String> KNN_REMOTE_BUILD_VECTOR_ENCODING_SETTING = new Setting<>(
+        KNN_REMOTE_BUILD_VECTOR_ENCODING,
+        "float",
+        value -> {
+            if (!"float".equals(value) && !"osq2".equals(value)) {
+                throw new IllegalArgumentException(
+                    "Invalid value [" + value + "] for [" + KNN_REMOTE_BUILD_VECTOR_ENCODING + "], expected [float] or [osq2]"
+                );
+            }
+            return value;
+        },
+        NodeScope,
+        Dynamic
+    );
+
+    /**
      * Cluster-level toggle for the dynamic knn_vector mapping feature. When {@code false} (default),
      * both the auto-inference path ({@link org.opensearch.knn.plugin.KNNDynamicFieldTypeInferencer})
      * and the {@code match_mapping_type: knn_vector} dynamic-template handler
@@ -761,6 +781,10 @@ public class KNNSettings {
             return KNN_REMOTE_BUILD_SERVER_PASSWORD_SETTING;
         }
 
+        if (KNN_REMOTE_BUILD_VECTOR_ENCODING.equals(key)) {
+            return KNN_REMOTE_BUILD_VECTOR_ENCODING_SETTING;
+        }
+
         if (INDEX_KNN_FAISS_EFFICIENT_FILTER_DISABLE_EXACT_SEARCH.equals(key)) {
             return INDEX_KNN_FAISS_EFFICIENT_FILTER_DISABLE_EXACT_SEARCH_SETTING;
         }
@@ -806,6 +830,7 @@ public class KNNSettings {
             KNN_REMOTE_BUILD_CLIENT_TIMEOUT_SETTING,
             KNN_REMOTE_BUILD_SERVER_USERNAME_SETTING,
             KNN_REMOTE_BUILD_SERVER_PASSWORD_SETTING,
+            KNN_REMOTE_BUILD_VECTOR_ENCODING_SETTING,
             INDEX_KNN_FAISS_EFFICIENT_FILTER_DISABLE_EXACT_SEARCH_SETTING,
             KNN_DYNAMIC_MAPPING_ENABLED_SETTING
         );

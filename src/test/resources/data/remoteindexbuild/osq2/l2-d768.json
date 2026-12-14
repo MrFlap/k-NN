@@ -1,0 +1,1 @@
+{"n": 64, "d": 768, "similarity": "EUCLIDEAN", "bits": 2, "iters": 0, "lambda": 0.1, "dims_padded": 768, "code_bytes": 192, "record_bytes": 208, "centroid_dp": 1.5180811, "lucene": "10.6.1"}

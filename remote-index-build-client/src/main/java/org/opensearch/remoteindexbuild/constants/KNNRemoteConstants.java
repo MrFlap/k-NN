@@ -51,4 +51,5 @@ public class KNNRemoteConstants {
     public static final String VECTOR_DATA_TYPE_FIELD = "data_type";
     public static final String KNN_ENGINE = "engine";
     public static final String SKIP_STORED_VECTORS = "skip_stored_vectors";
+    public static final String VECTOR_ENCODING = "vector_encoding";
 }

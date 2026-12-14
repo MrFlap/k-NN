@@ -53,6 +53,7 @@ public class DefaultVectorRepositoryAccessor implements VectorRepositoryAccessor
      * @param totalLiveDocs             Number of documents we are processing. This is used to compute the size of the blob we are writing
      * @param vectorDataType            Data type of the vector (FLOAT, BYTE, BINARY)
      * @param knnVectorValuesSupplier   Supplier for {@link KNNVectorValues}
+     * @param vectorEncoder             Encodes FLOAT vectors as 2-bit OSQ records, or null to upload vectors as-is
      * @throws IOException
      * @throws InterruptedException
      */
@@ -61,12 +62,14 @@ public class DefaultVectorRepositoryAccessor implements VectorRepositoryAccessor
         String blobName,
         int totalLiveDocs,
         VectorDataType vectorDataType,
-        Supplier<KNNVectorValues<?>> knnVectorValuesSupplier
+        Supplier<KNNVectorValues<?>> knnVectorValuesSupplier,
+        Osq2VectorEncoder vectorEncoder
     ) throws IOException, InterruptedException {
         assert blobContainer != null;
         KNNVectorValues<?> knnVectorValues = knnVectorValuesSupplier.get();
         initializeVectorValues(knnVectorValues);
-        long vectorBlobLength = (long) knnVectorValues.bytesPerVector() * totalLiveDocs;
+        int bytesPerVector = vectorEncoder == null ? knnVectorValues.bytesPerVector() : vectorEncoder.recordBytes();
+        long vectorBlobLength = (long) bytesPerVector * totalLiveDocs;
 
         // TODO : Once Lucene patch https://github.com/apache/lucene/issues/14992 is merged, remove vector data type check in condition.
         // That issue is specific to MergedByteVectorValues (BYTE/BINARY); HALF_FLOAT rides on Lucene's
@@ -77,7 +80,13 @@ public class DefaultVectorRepositoryAccessor implements VectorRepositoryAccessor
             log.debug("Container {} Supports Parallel Blob Upload", blobContainer);
             // WriteContext is the main entry point into asyncBlobUpload. It stores all of our upload configurations, analogous to
             // BuildIndexParams
-            WriteContext writeContext = createWriteContext(blobName, vectorBlobLength, knnVectorValuesSupplier, vectorDataType);
+            WriteContext writeContext = createWriteContext(
+                blobName,
+                vectorBlobLength,
+                knnVectorValuesSupplier,
+                vectorDataType,
+                vectorEncoder
+            );
 
             AtomicReference<Exception> exception = new AtomicReference<>();
             final CountDownLatch latch = new CountDownLatch(1);
@@ -115,7 +124,7 @@ public class DefaultVectorRepositoryAccessor implements VectorRepositoryAccessor
             // Write Vectors
             try (
                 InputStream vectorStream = new BufferedInputStream(
-                    new VectorValuesInputStream(knnVectorValuesSupplier.get(), vectorDataType),
+                    new VectorValuesInputStream(knnVectorValuesSupplier.get(), vectorDataType, 0, Long.MAX_VALUE, vectorEncoder),
                     VECTOR_UPLOAD_BUFFER_SIZE
                 )
             ) {
@@ -170,12 +179,13 @@ public class DefaultVectorRepositoryAccessor implements VectorRepositoryAccessor
         long partSize,
         long vectorBlobLength,
         Supplier<KNNVectorValues<?>> knnVectorValuesSupplier,
-        VectorDataType vectorDataType
+        VectorDataType vectorDataType,
+        Osq2VectorEncoder vectorEncoder
     ) {
         long lastPartSize = (vectorBlobLength % partSize) != 0 ? vectorBlobLength % partSize : partSize;
         int numberOfParts = (int) ((vectorBlobLength % partSize) == 0 ? vectorBlobLength / partSize : (vectorBlobLength / partSize) + 1);
         return new StreamContext(
-            getTransferPartStreamSupplier(knnVectorValuesSupplier, vectorDataType),
+            getTransferPartStreamSupplier(knnVectorValuesSupplier, vectorDataType, vectorEncoder),
             partSize,
             lastPartSize,
             numberOfParts
@@ -191,7 +201,8 @@ public class DefaultVectorRepositoryAccessor implements VectorRepositoryAccessor
      */
     private CheckedTriFunction<Integer, Long, Long, InputStreamContainer, IOException> getTransferPartStreamSupplier(
         Supplier<KNNVectorValues<?>> knnVectorValuesSupplier,
-        VectorDataType vectorDataType
+        VectorDataType vectorDataType,
+        Osq2VectorEncoder vectorEncoder
     ) {
         return ((partNo, size, position) -> {
             log.info("Creating InputStream for partNo: {}, size: {}, position: {}", partNo, size, position);
@@ -199,7 +210,8 @@ public class DefaultVectorRepositoryAccessor implements VectorRepositoryAccessor
                 knnVectorValuesSupplier.get(),
                 vectorDataType,
                 position,
-                size
+                size,
+                vectorEncoder
             );
             return new InputStreamContainer(vectorValuesInputStream, size, position);
         });
@@ -218,10 +230,13 @@ public class DefaultVectorRepositoryAccessor implements VectorRepositoryAccessor
         String blobName,
         long vectorBlobLength,
         Supplier<KNNVectorValues<?>> knnVectorValuesSupplier,
-        VectorDataType vectorDataType
+        VectorDataType vectorDataType,
+        Osq2VectorEncoder vectorEncoder
     ) {
         return new WriteContext.Builder().fileName(blobName + VECTOR_BLOB_FILE_EXTENSION)
-            .streamContextSupplier((partSize) -> getStreamContext(partSize, vectorBlobLength, knnVectorValuesSupplier, vectorDataType))
+            .streamContextSupplier(
+                (partSize) -> getStreamContext(partSize, vectorBlobLength, knnVectorValuesSupplier, vectorDataType, vectorEncoder)
+            )
             .fileSize(vectorBlobLength)
             .failIfAlreadyExists(true)
             .writePriority(WritePriority.NORMAL)

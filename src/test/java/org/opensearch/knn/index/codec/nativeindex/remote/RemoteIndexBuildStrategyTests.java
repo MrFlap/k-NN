@@ -7,6 +7,7 @@ package org.opensearch.knn.index.codec.nativeindex.remote;
 
 import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.index.SegmentWriteState;
+import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
@@ -34,6 +35,7 @@ import org.opensearch.knn.index.mapper.CompressionLevel;
 import org.opensearch.knn.index.mapper.Mode;
 import org.opensearch.knn.index.store.IndexOutputWithBuffer;
 import org.opensearch.knn.index.vectorvalues.KNNVectorValuesFactory;
+import org.opensearch.knn.index.vectorvalues.TestVectorValues;
 import org.opensearch.knn.plugin.stats.KNNRemoteIndexBuildValue;
 import org.opensearch.remoteindexbuild.model.RemoteBuildRequest;
 import org.opensearch.repositories.RepositoriesService;
@@ -41,6 +43,8 @@ import org.opensearch.repositories.RepositoryMissingException;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -400,7 +404,8 @@ public class RemoteIndexBuildStrategyTests extends RemoteIndexBuildTests {
             createTestRepositoryMetadata(),
             MOCK_FULL_PATH,
             getMockParameterMap(),
-            resolvedSpec
+            resolvedSpec,
+            null
         );
         assertEquals(S3, request.getRepositoryType());
         assertEquals(TEST_BUCKET, request.getContainerName());
@@ -430,7 +435,8 @@ public class RemoteIndexBuildStrategyTests extends RemoteIndexBuildTests {
             createTestRepositoryMetadata(),
             MOCK_FULL_PATH,
             getMockSQOneBitParameterMap(),
-            resolvedSpec
+            resolvedSpec,
+            null
         );
         assertEquals(VectorDataType.FLOAT.getValue(), request.getVectorDataType());
         assertTrue(request.isSkipStoredVectors());
@@ -454,7 +460,8 @@ public class RemoteIndexBuildStrategyTests extends RemoteIndexBuildTests {
             createTestRepositoryMetadata(),
             MOCK_FULL_PATH,
             getMockSQParameterMap(2),
-            resolvedSpec
+            resolvedSpec,
+            null
         );
         assertEquals(VectorDataType.FLOAT.getValue(), request.getVectorDataType());
         assertTrue(request.isSkipStoredVectors());
@@ -478,7 +485,8 @@ public class RemoteIndexBuildStrategyTests extends RemoteIndexBuildTests {
             createTestRepositoryMetadata(),
             MOCK_FULL_PATH,
             getMockSQParameterMap(4),
-            resolvedSpec
+            resolvedSpec,
+            null
         );
         assertEquals(VectorDataType.FLOAT.getValue(), request.getVectorDataType());
         assertTrue(request.isSkipStoredVectors());
@@ -502,7 +510,8 @@ public class RemoteIndexBuildStrategyTests extends RemoteIndexBuildTests {
             createTestRepositoryMetadata(),
             MOCK_FULL_PATH,
             getMockSQParameterMap(16),
-            resolvedSpec
+            resolvedSpec,
+            null
         );
         assertFalse(request.isSkipStoredVectors());
     }
@@ -549,7 +558,8 @@ public class RemoteIndexBuildStrategyTests extends RemoteIndexBuildTests {
             createTestRepositoryMetadata(),
             MOCK_FULL_PATH,
             getMockFP16ParameterMap(),
-            resolvedSpec
+            resolvedSpec,
+            null
         );
         assertEquals("half_float", request.getVectorDataType());
         assertFalse(request.isSkipStoredVectors());
@@ -570,7 +580,8 @@ public class RemoteIndexBuildStrategyTests extends RemoteIndexBuildTests {
             createTestRepositoryMetadata(),
             MOCK_FULL_PATH,
             getMockParameterMap(),
-            resolvedSpec
+            resolvedSpec,
+            null
         );
         assertEquals(VectorDataType.HALF_FLOAT.getValue(), request.getVectorDataType());
         assertEquals(2, request.getDimension());
@@ -594,7 +605,8 @@ public class RemoteIndexBuildStrategyTests extends RemoteIndexBuildTests {
             createTestRepositoryMetadata(),
             MOCK_FULL_PATH,
             getMockSQOneBitParameterMap(),
-            resolvedSpec
+            resolvedSpec,
+            null
         );
         assertEquals(VectorDataType.HALF_FLOAT.getValue(), request.getVectorDataType());
         assertTrue(request.isSkipStoredVectors());
@@ -669,10 +681,125 @@ public class RemoteIndexBuildStrategyTests extends RemoteIndexBuildTests {
             createTestRepositoryMetadata(),
             MOCK_FULL_PATH,
             getMockParameterMap(),
-            remoteSpec(Encoder.EncoderType.FLAT, Encoder.QuantizationBits.FULL_PRECISION, VectorDataType.FLOAT)
+            remoteSpec(Encoder.EncoderType.FLAT, Encoder.QuantizationBits.FULL_PRECISION, VectorDataType.FLOAT),
+            null
         );
         assertEquals(VectorDataType.FLOAT.getValue(), request.getVectorDataType());
         assertTrue(request.isSkipStoredVectors());
+    }
+
+    public void testVectorEncodingSetting() {
+        assertEquals("float", KNNSettings.KNN_REMOTE_BUILD_VECTOR_ENCODING_SETTING.get(Settings.EMPTY));
+        assertEquals(
+            "osq2",
+            KNNSettings.KNN_REMOTE_BUILD_VECTOR_ENCODING_SETTING.get(
+                Settings.builder().put(KNNSettings.KNN_REMOTE_BUILD_VECTOR_ENCODING, "osq2").build()
+            )
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> KNNSettings.KNN_REMOTE_BUILD_VECTOR_ENCODING_SETTING.get(
+                Settings.builder().put(KNNSettings.KNN_REMOTE_BUILD_VECTOR_ENCODING, "osq4").build()
+            )
+        );
+    }
+
+    public void testCreateVectorEncoder() throws IOException {
+        final ResolvedIndexSpec flat = remoteSpec(Encoder.EncoderType.FLAT, Encoder.QuantizationBits.FULL_PRECISION, VectorDataType.FLOAT);
+        final Map<String, Object> l2 = Map.of(SPACE_TYPE, "l2");
+        final BuildIndexParams d256 = floatBuildIndexParams(256);
+
+        setVectorEncoding("osq2");
+        final Osq2VectorEncoder encoder = RemoteIndexBuildStrategy.createVectorEncoder(d256, l2, flat);
+        assertNotNull(encoder);
+        assertEquals(256 / 4 + 16, encoder.recordBytes());
+        assertNotNull(RemoteIndexBuildStrategy.createVectorEncoder(d256, Map.of(SPACE_TYPE, "innerproduct"), flat));
+        // Space types other than l2 and innerproduct, dimension below 256, and non-flat encoders upload fp32
+        assertNull(RemoteIndexBuildStrategy.createVectorEncoder(d256, Map.of(SPACE_TYPE, "cosinesimil"), flat));
+        assertNull(RemoteIndexBuildStrategy.createVectorEncoder(d256, Map.of(SPACE_TYPE, "hamming"), flat));
+        assertNull(RemoteIndexBuildStrategy.createVectorEncoder(floatBuildIndexParams(255), l2, flat));
+        assertNull(
+            RemoteIndexBuildStrategy.createVectorEncoder(
+                d256,
+                l2,
+                remoteSpec(Encoder.EncoderType.SQ, Encoder.QuantizationBits.TWO, VectorDataType.FLOAT)
+            )
+        );
+        assertNull(
+            RemoteIndexBuildStrategy.createVectorEncoder(
+                d256,
+                l2,
+                remoteSpec(Encoder.EncoderType.SQ, Encoder.QuantizationBits.SIXTEEN, VectorDataType.FLOAT)
+            )
+        );
+        // Non-float uploads keep their encoding
+        assertNull(RemoteIndexBuildStrategy.createVectorEncoder(halfFloatBuildIndexParams(), l2, flat));
+        assertNull(
+            RemoteIndexBuildStrategy.createVectorEncoder(
+                BuildIndexParams.builder().vectorDataType(VectorDataType.BYTE).build(),
+                l2,
+                remoteSpec(Encoder.EncoderType.FLAT, Encoder.QuantizationBits.FULL_PRECISION, VectorDataType.BYTE)
+            )
+        );
+
+        // Off unless the setting is osq2
+        setVectorEncoding("float");
+        assertNull(RemoteIndexBuildStrategy.createVectorEncoder(d256, l2, flat));
+        setVectorEncoding(null);
+        assertNull(RemoteIndexBuildStrategy.createVectorEncoder(d256, l2, flat));
+    }
+
+    public void testBuildRequestWithVectorEncoding() throws IOException {
+        final ResolvedIndexSpec flat = remoteSpec(Encoder.EncoderType.FLAT, Encoder.QuantizationBits.FULL_PRECISION, VectorDataType.FLOAT);
+        final Osq2VectorEncoder encoder = new Osq2VectorEncoder(VectorSimilarityFunction.EUCLIDEAN, new float[] { 2, 3 });
+        RemoteBuildRequest request = RemoteIndexBuildStrategy.buildRemoteBuildRequest(
+            createTestIndexSettings(),
+            buildIndexParams,
+            createTestRepositoryMetadata(),
+            MOCK_FULL_PATH,
+            getMockParameterMap(),
+            flat,
+            encoder
+        );
+        // data_type stays float; the encoding rides alongside it
+        assertEquals(VectorDataType.FLOAT.getValue(), request.getVectorDataType());
+        assertEquals(encoder.toRequestField(), request.getVectorEncoding());
+
+        request = RemoteIndexBuildStrategy.buildRemoteBuildRequest(
+            createTestIndexSettings(),
+            buildIndexParams,
+            createTestRepositoryMetadata(),
+            MOCK_FULL_PATH,
+            getMockParameterMap(),
+            flat,
+            null
+        );
+        assertNull(request.getVectorEncoding());
+    }
+
+    private void setVectorEncoding(String value) {
+        final ClusterSettings clusterSettings = mock(ClusterSettings.class);
+        when(clusterSettings.get(KNNSettings.KNN_REMOTE_BUILD_VECTOR_ENCODING_SETTING)).thenReturn(value);
+        when(clusterService.getClusterSettings()).thenReturn(clusterSettings);
+        KNNSettings.state().setClusterService(clusterService);
+    }
+
+    private BuildIndexParams floatBuildIndexParams(int dimension) {
+        final List<float[]> vectors = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            vectors.add(TestVectorValues.getRandomVector(dimension));
+        }
+        return BuildIndexParams.builder()
+            .field(buildIndexParams.getField())
+            .vectorDataType(VectorDataType.FLOAT)
+            .knnVectorValuesSupplier(
+                KNNVectorValuesFactory.getVectorValuesSupplier(
+                    VectorDataType.FLOAT,
+                    new TestVectorValues.PreDefinedFloatVectorValues(vectors)
+                )
+            )
+            .totalLiveDocs(vectors.size())
+            .build();
     }
 
     private static ResolvedIndexSpec remoteSpec(

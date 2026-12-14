@@ -7,16 +7,19 @@ package org.opensearch.knn.index.codec.nativeindex.remote;
 
 import org.opensearch.common.Randomness;
 
+import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.opensearch.common.blobstore.AsyncMultiStreamBlobContainer;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
 import org.opensearch.common.blobstore.BlobStore;
 import org.opensearch.common.blobstore.fs.FsBlobStore;
+import org.opensearch.common.blobstore.stream.write.WriteContext;
 import org.opensearch.knn.index.VectorDataType;
 import org.opensearch.knn.index.engine.KNNEngine;
 import org.opensearch.knn.index.store.IndexOutputWithBuffer;
@@ -62,7 +65,7 @@ public class DefaultVectorRepositoryAccessorTests extends RemoteIndexBuildTests 
 
         String BLOB_NAME = "test_blob";
         int NUM_DOCS = 100;
-        objectUnderTest.writeToRepository(BLOB_NAME, NUM_DOCS, VectorDataType.FLOAT, knnVectorValuesSupplier);
+        objectUnderTest.writeToRepository(BLOB_NAME, NUM_DOCS, VectorDataType.FLOAT, knnVectorValuesSupplier, null);
 
         KNNVectorValues<?> knnVectorValues = knnVectorValuesSupplier.get();
         initializeVectorValues(knnVectorValues);
@@ -96,7 +99,7 @@ public class DefaultVectorRepositoryAccessorTests extends RemoteIndexBuildTests 
 
         String BLOB_NAME = "test_blob";
         int NUM_DOCS = 100;
-        objectUnderTest.writeToRepository(BLOB_NAME, NUM_DOCS, VectorDataType.FLOAT, knnVectorValuesSupplier);
+        objectUnderTest.writeToRepository(BLOB_NAME, NUM_DOCS, VectorDataType.FLOAT, knnVectorValuesSupplier, null);
 
         verify(testContainer).asyncBlobUpload(any(), any());
         verify(testContainer).writeBlob(eq(BLOB_NAME + DOC_ID_FILE_EXTENSION), any(), eq((long) NUM_DOCS * Integer.BYTES), eq(true));
@@ -124,7 +127,7 @@ public class DefaultVectorRepositoryAccessorTests extends RemoteIndexBuildTests 
             VectorDataType.HALF_FLOAT,
             randomVectorValues
         );
-        objectUnderTest.writeToRepository(BLOB_NAME, NUM_DOCS, VectorDataType.HALF_FLOAT, halfFloatVectorValuesSupplier);
+        objectUnderTest.writeToRepository(BLOB_NAME, NUM_DOCS, VectorDataType.HALF_FLOAT, halfFloatVectorValuesSupplier, null);
 
         verify(testContainer).asyncBlobUpload(any(), any());
         verify(testContainer).writeBlob(eq(BLOB_NAME + DOC_ID_FILE_EXTENSION), any(), eq((long) NUM_DOCS * Integer.BYTES), eq(true));
@@ -144,7 +147,7 @@ public class DefaultVectorRepositoryAccessorTests extends RemoteIndexBuildTests 
             VectorDataType.HALF_FLOAT,
             randomVectorValues
         );
-        objectUnderTest.writeToRepository(BLOB_NAME, NUM_DOCS, VectorDataType.HALF_FLOAT, supplier);
+        objectUnderTest.writeToRepository(BLOB_NAME, NUM_DOCS, VectorDataType.HALF_FLOAT, supplier, null);
 
         KNNVectorValues<?> knnVectorValues = supplier.get();
         initializeVectorValues(knnVectorValues);
@@ -155,6 +158,43 @@ public class DefaultVectorRepositoryAccessorTests extends RemoteIndexBuildTests 
             eq(true)
         );
         verify(testContainer).writeBlob(eq(BLOB_NAME + DOC_ID_FILE_EXTENSION), any(), eq((long) NUM_DOCS * Integer.BYTES), eq(true));
+    }
+
+    /**
+     * 2-bit OSQ uploads are one fixed-size record per doc, on both the sequential and the parallel upload paths.
+     */
+    public void testRepositoryInteraction_osq2BlobLengthIsRecordBytes() throws IOException, InterruptedException {
+        BlobPath testBasePath = new BlobPath().add("testBasePath");
+        String BLOB_NAME = "test_blob";
+        int NUM_DOCS = 100;
+        // The test vectors are 2-d: padded to 64 dims, so 16 bytes of codes plus 16 of corrections
+        Osq2VectorEncoder encoder = new Osq2VectorEncoder(VectorSimilarityFunction.EUCLIDEAN, new float[2]);
+        assertEquals(32, encoder.recordBytes());
+
+        BlobContainer testContainer = Mockito.spy(new TestBlobContainer(mock(FsBlobStore.class), testBasePath, mock(Path.class)));
+        new DefaultVectorRepositoryAccessor(testContainer).writeToRepository(
+            BLOB_NAME,
+            NUM_DOCS,
+            VectorDataType.FLOAT,
+            knnVectorValuesSupplier,
+            encoder
+        );
+        verify(testContainer).writeBlob(eq(BLOB_NAME + VECTOR_BLOB_FILE_EXTENSION), any(), eq(NUM_DOCS * 32L), eq(true));
+        verify(testContainer).writeBlob(eq(BLOB_NAME + DOC_ID_FILE_EXTENSION), any(), eq((long) NUM_DOCS * Integer.BYTES), eq(true));
+
+        AsyncMultiStreamBlobContainer asyncContainer = Mockito.spy(
+            new TestAsyncBlobContainer(mock(FsBlobStore.class), testBasePath, mock(Path.class), false)
+        );
+        new DefaultVectorRepositoryAccessor(asyncContainer).writeToRepository(
+            BLOB_NAME,
+            NUM_DOCS,
+            VectorDataType.FLOAT,
+            knnVectorValuesSupplier,
+            encoder
+        );
+        ArgumentCaptor<WriteContext> writeContext = ArgumentCaptor.forClass(WriteContext.class);
+        verify(asyncContainer).asyncBlobUpload(writeContext.capture(), any());
+        assertEquals(NUM_DOCS * 32L, writeContext.getValue().getFileSize());
     }
 
     /**
@@ -180,7 +220,7 @@ public class DefaultVectorRepositoryAccessorTests extends RemoteIndexBuildTests 
         int NUM_DOCS = 100;
         assertThrows(
             IOException.class,
-            () -> objectUnderTest.writeToRepository(BLOB_NAME, NUM_DOCS, VectorDataType.FLOAT, knnVectorValuesSupplier)
+            () -> objectUnderTest.writeToRepository(BLOB_NAME, NUM_DOCS, VectorDataType.FLOAT, knnVectorValuesSupplier, null)
         );
 
         verify(testContainer).asyncBlobUpload(any(), any());

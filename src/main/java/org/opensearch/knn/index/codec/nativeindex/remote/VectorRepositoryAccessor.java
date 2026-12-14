@@ -23,6 +23,7 @@ interface VectorRepositoryAccessor {
      * @param totalLiveDocs             Number of documents we are processing. This is used to compute the size of the blob we are writing
      * @param vectorDataType            Data type of the vector (FLOAT, BYTE, BINARY)
      * @param knnVectorValuesSupplier   Supplier for {@link org.opensearch.knn.index.vectorvalues.KNNVectorValues}
+     * @param vectorEncoder             Encodes FLOAT vectors as 2-bit OSQ records, or null to upload vectors as-is
      * @throws java.io.IOException
      * @throws InterruptedException
      */
@@ -30,7 +31,8 @@ interface VectorRepositoryAccessor {
         String blobName,
         int totalLiveDocs,
         VectorDataType vectorDataType,
-        Supplier<KNNVectorValues<?>> knnVectorValuesSupplier
+        Supplier<KNNVectorValues<?>> knnVectorValuesSupplier,
+        Osq2VectorEncoder vectorEncoder
     ) throws IOException, InterruptedException;
 
     /**

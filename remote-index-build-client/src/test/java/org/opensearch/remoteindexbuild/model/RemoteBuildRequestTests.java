@@ -42,6 +42,7 @@ import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.S3;
 import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.TENANT_ID;
 import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.VECTOR_BLOB_FILE_EXTENSION;
 import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.VECTOR_DATA_TYPE_FIELD;
+import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.VECTOR_ENCODING;
 import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.VECTOR_PATH;
 
 public class RemoteBuildRequestTests extends OpenSearchSingleNodeTestCase {
@@ -131,6 +132,65 @@ public class RemoteBuildRequestTests extends OpenSearchSingleNodeTestCase {
         );
         Map<String, Object> map = parser.map();
         assertEquals(true, map.get(SKIP_STORED_VECTORS));
+    }
+
+    public void testToXContentWithVectorEncoding() throws IOException {
+        Map<String, Object> vectorEncoding = Map.of(
+            "type",
+            "osq",
+            "bits",
+            2,
+            "layout",
+            "lucene104_dibit",
+            "centroid",
+            "AACAPwAAAEA=",
+            "centroid_dp",
+            5.0f
+        );
+        RemoteBuildRequest request = RemoteBuildRequest.builder()
+            .repositoryType(S3)
+            .containerName(TEST_BUCKET)
+            .vectorPath(MOCK_FULL_PATH + VECTOR_BLOB_FILE_EXTENSION)
+            .docIdPath(MOCK_FULL_PATH + DOC_ID_FILE_EXTENSION)
+            .tenantId(TEST_CLUSTER)
+            .dimension(2)
+            .docCount(2)
+            .vectorDataType(FLOAT)
+            .engine(FAISS)
+            .indexParameters(
+                RemoteFaissHNSWIndexParameters.builder()
+                    .algorithm(HNSW_ALGORITHM)
+                    .spaceType(L2_SPACE_TYPE)
+                    .efConstruction(94)
+                    .efSearch(89)
+                    .m(14)
+                    .build()
+            )
+            .vectorEncoding(vectorEncoding)
+            .build();
+
+        String jsonRequest;
+        try (XContentBuilder builder = JsonXContent.contentBuilder()) {
+            request.toXContent(builder, ToXContentObject.EMPTY_PARAMS);
+            jsonRequest = builder.toString();
+        }
+        Map<String, Object> map = JsonXContent.jsonXContent.createParser(
+            NamedXContentRegistry.EMPTY,
+            DeprecationHandler.THROW_UNSUPPORTED_OPERATION,
+            jsonRequest
+        ).map();
+        // Everything else is as without the encoding, which testToXContent shows is omitted when null
+        assertEquals(FLOAT, map.get(VECTOR_DATA_TYPE_FIELD));
+        assertEquals(
+            Map.of("type", "osq", "bits", 2, "layout", "lucene104_dibit", "centroid", "AACAPwAAAEA=", "centroid_dp", 5.0),
+            map.remove(VECTOR_ENCODING)
+        );
+        Map<String, Object> expected = JsonXContent.jsonXContent.createParser(
+            NamedXContentRegistry.EMPTY,
+            DeprecationHandler.THROW_UNSUPPORTED_OPERATION,
+            getMockExpectedJson()
+        ).map();
+        assertEquals(expected, map);
     }
 
     /**

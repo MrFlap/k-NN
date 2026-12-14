@@ -43,6 +43,8 @@ class VectorValuesInputStream extends InputStream {
     private final byte[] halfFloatVectorBytes;
     private long bytesRemaining;
     private final VectorDataType vectorDataType;
+    // Non-null when FLOAT vectors are uploaded as 2-bit OSQ records instead of fp32; owned by this stream
+    private final Osq2VectorEncoder vectorEncoder;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     /**
@@ -61,16 +63,24 @@ class VectorValuesInputStream extends InputStream {
      * @param vectorDataType
      * @param startPosition
      * @param size
+     * @param vectorEncoder     encodes FLOAT vectors as 2-bit OSQ records, or null to upload them as fp32
      * @throws IOException
      * @see DocIdInputStream
      */
-    public VectorValuesInputStream(KNNVectorValues<?> knnVectorValues, VectorDataType vectorDataType, long startPosition, long size)
-        throws IOException {
+    public VectorValuesInputStream(
+        KNNVectorValues<?> knnVectorValues,
+        VectorDataType vectorDataType,
+        long startPosition,
+        long size,
+        Osq2VectorEncoder vectorEncoder
+    ) throws IOException {
         this.bytesRemaining = size;
         this.knnVectorValues = knnVectorValues;
         this.vectorDataType = vectorDataType;
+        // Parts are read concurrently, so each stream gets its own encoder scratch
+        this.vectorEncoder = vectorEncoder == null ? null : vectorEncoder.copy();
         initializeVectorValues(this.knnVectorValues);
-        this.bytesPerVector = this.knnVectorValues.bytesPerVector();
+        this.bytesPerVector = this.vectorEncoder == null ? this.knnVectorValues.bytesPerVector() : this.vectorEncoder.recordBytes();
         this.halfFloatVectorBytes = vectorDataType == HALF_FLOAT ? new byte[bytesPerVector] : null;
         // We use currentBuffer == null to indicate that there are no more vectors to be read
         this.currentBuffer = ByteBuffer.allocate(bytesPerVector).order(ByteOrder.LITTLE_ENDIAN);
@@ -88,7 +98,12 @@ class VectorValuesInputStream extends InputStream {
      * @see DocIdInputStream
      */
     public VectorValuesInputStream(KNNVectorValues<?> knnVectorValues, VectorDataType vectorDataType) throws IOException {
-        this(knnVectorValues, vectorDataType, 0, Long.MAX_VALUE);
+        this(knnVectorValues, vectorDataType, 0, Long.MAX_VALUE, null);
+    }
+
+    public VectorValuesInputStream(KNNVectorValues<?> knnVectorValues, VectorDataType vectorDataType, long startPosition, long size)
+        throws IOException {
+        this(knnVectorValues, vectorDataType, startPosition, size, null);
     }
 
     @Override
@@ -207,7 +222,11 @@ class VectorValuesInputStream extends InputStream {
         currentBuffer.clear();
         if (vectorDataType == FLOAT) {
             float[] floatVector = ((KNNFloatVectorValues) knnVectorValues).getVector();
-            currentBuffer.asFloatBuffer().put(floatVector);
+            if (vectorEncoder != null) {
+                vectorEncoder.encode(floatVector, currentBuffer);
+            } else {
+                currentBuffer.asFloatBuffer().put(floatVector);
+            }
         } else if (vectorDataType == HALF_FLOAT) {
             // Encoded to fp16 (2 bytes per dimension) on the data node; the remote build service consumes fp16
             // directly. This is the HALF_FLOAT field type only - a FLOAT field with the fp16 SQ encoder is

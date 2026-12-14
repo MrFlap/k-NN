@@ -11,6 +11,7 @@ import org.opensearch.core.xcontent.ToXContentObject;
 import org.opensearch.core.xcontent.XContentBuilder;
 
 import java.io.IOException;
+import java.util.Map;
 
 import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.CONTAINER_NAME;
 import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.DIMENSION;
@@ -22,6 +23,7 @@ import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.KNN_E
 import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.REPOSITORY_TYPE;
 import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.TENANT_ID;
 import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.VECTOR_DATA_TYPE_FIELD;
+import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.VECTOR_ENCODING;
 import static org.opensearch.remoteindexbuild.constants.KNNRemoteConstants.VECTOR_PATH;
 
 /**
@@ -42,6 +44,8 @@ public class RemoteBuildRequest implements ToXContentObject {
     protected String engine;
     protected RemoteIndexParameters indexParameters;
     protected boolean skipStoredVectors;
+    // Null unless the uploaded vectors are encoded (e.g. 2-bit OSQ); omitted from the JSON when null
+    protected Map<String, Object> vectorEncoding;
 
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
@@ -57,6 +61,9 @@ public class RemoteBuildRequest implements ToXContentObject {
         builder.field(KNN_ENGINE, engine);
         builder.field(INDEX_PARAMETERS, indexParameters);
         builder.field(SKIP_STORED_VECTORS, skipStoredVectors);
+        if (vectorEncoding != null) {
+            builder.field(VECTOR_ENCODING, vectorEncoding);
+        }
         builder.endObject();
         return builder;
     }

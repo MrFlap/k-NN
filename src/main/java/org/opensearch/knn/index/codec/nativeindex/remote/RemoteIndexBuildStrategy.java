@@ -11,6 +11,7 @@ import com.google.common.annotations.VisibleForTesting;
 import lombok.NonNull;
 import lombok.extern.log4j.Log4j2;
 import org.apache.lucene.index.MergeAbortChecker;
+import org.apache.lucene.index.VectorSimilarityFunction;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.metadata.RepositoryMetadata;
 import org.opensearch.common.UUIDs;
@@ -30,6 +31,7 @@ import org.opensearch.knn.index.engine.KNNLibraryIndexingContext;
 import org.opensearch.knn.index.engine.ResolvedIndexSpec;
 import org.opensearch.knn.index.remote.RemoteIndexWaiter;
 import org.opensearch.knn.index.remote.RemoteIndexWaiterFactory;
+import org.opensearch.knn.index.vectorvalues.KNNFloatVectorValues;
 import org.opensearch.knn.index.vectorvalues.KNNVectorValues;
 import org.opensearch.knn.index.vectorvalues.QuantizedKNNBinaryVectorValues;
 import org.opensearch.remoteindexbuild.client.RemoteIndexClient;
@@ -50,10 +52,12 @@ import java.util.function.Supplier;
 import static org.opensearch.knn.common.KNNConstants.BUCKET;
 import static org.opensearch.knn.common.KNNConstants.DOC_ID_FILE_EXTENSION;
 import static org.opensearch.knn.common.KNNConstants.S3;
+import static org.opensearch.knn.common.KNNConstants.SPACE_TYPE;
 import static org.opensearch.knn.common.KNNConstants.VECTORS_PATH;
 import static org.opensearch.knn.common.KNNConstants.VECTOR_BLOB_FILE_EXTENSION;
 import static org.opensearch.knn.index.KNNSettings.KNN_INDEX_REMOTE_VECTOR_BUILD_SETTING;
 import static org.opensearch.knn.index.KNNSettings.KNN_INDEX_REMOTE_VECTOR_BUILD_SIZE_MIN_SETTING;
+import static org.opensearch.knn.index.KNNSettings.KNN_REMOTE_BUILD_VECTOR_ENCODING;
 import static org.opensearch.knn.index.KNNSettings.KNN_REMOTE_VECTOR_BUILD_SIZE_MAX_SETTING;
 import static org.opensearch.knn.index.KNNSettings.KNN_REMOTE_VECTOR_REPOSITORY_SETTING;
 import static org.opensearch.knn.index.codec.util.KNNCodecUtil.initializeVectorValues;
@@ -188,12 +192,17 @@ public class RemoteIndexBuildStrategy implements NativeIndexBuildStrategy {
         try {
             RepositoryContext repositoryContext = getRepositoryContext(indexInfo);
 
-            // 1. Write required data to repository
-            writeToRepository(repositoryContext, indexInfo);
+            // 1. Write required data to repository, as 2-bit OSQ records instead of fp32 when enabled for this field
+            Osq2VectorEncoder vectorEncoder = createVectorEncoder(
+                indexInfo,
+                knnLibraryIndexingContext.getLibraryParameters(),
+                knnLibraryIndexingContext.getResolvedSpec()
+            );
+            writeToRepository(repositoryContext, indexInfo, vectorEncoder);
 
             // 2. Trigger remote index build
             RemoteIndexClient client = RemoteIndexClientFactory.getRemoteIndexClient(KNNSettings.getRemoteBuildServiceEndpoint());
-            RemoteBuildResponse remoteBuildResponse = submitBuild(repositoryContext, indexInfo, client);
+            RemoteBuildResponse remoteBuildResponse = submitBuild(repositoryContext, indexInfo, client, vectorEncoder);
 
             // 3. Await vector build completion
             RemoteBuildStatusResponse remoteBuildStatusResponse = awaitIndexBuild(remoteBuildResponse, indexInfo, client);
@@ -238,7 +247,7 @@ public class RemoteIndexBuildStrategy implements NativeIndexBuildStrategy {
     /**
      * Writes the required vector and doc ID data to the repository
      */
-    private void writeToRepository(RepositoryContext repositoryContext, BuildIndexParams indexInfo) {
+    private void writeToRepository(RepositoryContext repositoryContext, BuildIndexParams indexInfo, Osq2VectorEncoder vectorEncoder) {
         VectorRepositoryAccessor vectorRepositoryAccessor = repositoryContext.vectorRepositoryAccessor;
         boolean success = false;
         metrics.startRepositoryWriteMetrics();
@@ -247,7 +256,8 @@ public class RemoteIndexBuildStrategy implements NativeIndexBuildStrategy {
                 repositoryContext.blobName,
                 indexInfo.getTotalLiveDocs(),
                 indexInfo.getVectorDataType(),
-                decorateVectorValuesSupplier(indexInfo)
+                decorateVectorValuesSupplier(indexInfo),
+                vectorEncoder
             );
             success = true;
         } catch (InterruptedException | IOException e) {
@@ -258,6 +268,36 @@ public class RemoteIndexBuildStrategy implements NativeIndexBuildStrategy {
         } finally {
             metrics.endRepositoryWriteMetrics(success);
         }
+    }
+
+    /**
+     * Returns the encoder that uploads this field's vectors as 2-bit OSQ records, or null to upload them as today.
+     * Encodes only when {@link KNNSettings#KNN_REMOTE_BUILD_VECTOR_ENCODING_SETTING} is osq2 and the field uploads plain
+     * fp32 vectors (FLOAT data with the FLAT encoder) of at least {@link Osq2VectorEncoder#MIN_DIMENSION} dimensions in
+     * the l2 or innerproduct space. Building the encoder costs one pass over the vectors to compute their centroid.
+     */
+    @VisibleForTesting
+    static Osq2VectorEncoder createVectorEncoder(
+        BuildIndexParams indexInfo,
+        Map<String, Object> libraryParameters,
+        ResolvedIndexSpec resolvedSpec
+    ) throws IOException {
+        if (!Osq2VectorEncoder.SETTING_VALUE.equals(KNNSettings.state().getSettingValue(KNN_REMOTE_BUILD_VECTOR_ENCODING))
+            || indexInfo.getVectorDataType() != VectorDataType.FLOAT
+            || resolvedSpec.getEncoderType() != Encoder.EncoderType.FLAT) {
+            return null;
+        }
+        VectorSimilarityFunction similarity = Osq2VectorEncoder.similarity(libraryParameters.get(SPACE_TYPE));
+        if (similarity == null) {
+            return null;
+        }
+        KNNVectorValues<?> vectorValues = indexInfo.getKnnVectorValuesSupplier().get();
+        initializeVectorValues(vectorValues);
+        if (vectorValues.dimension() < Osq2VectorEncoder.MIN_DIMENSION) {
+            return null;
+        }
+        log.debug("Uploading vectors of field [{}] as 2-bit OSQ records for remote index build", indexInfo.getField());
+        return Osq2VectorEncoder.fromVectors((KNNFloatVectorValues) vectorValues, similarity);
     }
 
     private static Supplier<KNNVectorValues<?>> decorateVectorValuesSupplier(final BuildIndexParams indexInfo) {
@@ -272,7 +312,12 @@ public class RemoteIndexBuildStrategy implements NativeIndexBuildStrategy {
      * Submits a remote build request to the remote index build service
      * @return RemoteBuildResponse containing the response from the remote service
      */
-    private RemoteBuildResponse submitBuild(RepositoryContext repositoryContext, BuildIndexParams indexInfo, RemoteIndexClient client) {
+    private RemoteBuildResponse submitBuild(
+        RepositoryContext repositoryContext,
+        BuildIndexParams indexInfo,
+        RemoteIndexClient client,
+        Osq2VectorEncoder vectorEncoder
+    ) {
         final RemoteBuildResponse remoteBuildResponse;
         boolean success = false;
         metrics.startBuildRequestMetrics();
@@ -283,7 +328,8 @@ public class RemoteIndexBuildStrategy implements NativeIndexBuildStrategy {
                 repositoryContext.blobStoreRepository.getMetadata(),
                 repositoryContext.blobPath.buildAsString() + repositoryContext.blobName,
                 knnLibraryIndexingContext.getLibraryParameters(),
-                knnLibraryIndexingContext.getResolvedSpec()
+                knnLibraryIndexingContext.getResolvedSpec(),
+                vectorEncoder
             );
             remoteBuildResponse = client.submitVectorBuild(buildRequest);
             success = true;
@@ -444,6 +490,7 @@ public class RemoteIndexBuildStrategy implements NativeIndexBuildStrategy {
      * @param fullPath           Full blob path + file name representing location of the vectors/doc IDs (excludes repository-specific prefix)
      * @param parameters         Map of parameters to be parsed and passed to the remote build service
      * @param resolvedSpec       ResolvedIndexSpec for spec-based decisions
+     * @param vectorEncoder      Encoder the vectors were uploaded with, or null if they were uploaded as-is
      * @throws IOException if an I/O error occurs
      */
     static RemoteBuildRequest buildRemoteBuildRequest(
@@ -452,7 +499,8 @@ public class RemoteIndexBuildStrategy implements NativeIndexBuildStrategy {
         RepositoryMetadata repositoryMetadata,
         String fullPath,
         Map<String, Object> parameters,
-        @NonNull ResolvedIndexSpec resolvedSpec
+        @NonNull ResolvedIndexSpec resolvedSpec,
+        Osq2VectorEncoder vectorEncoder
     ) throws IOException {
         final String repositoryType = repositoryMetadata.type();
         final String containerName;
@@ -481,6 +529,7 @@ public class RemoteIndexBuildStrategy implements NativeIndexBuildStrategy {
             .engine(indexInfo.getKnnEngine().getName())
             .indexParameters(indexInfo.getKnnEngine().createRemoteIndexingParameters(parameters))
             .skipStoredVectors(shouldSkipStoredVectors(indexSettings, resolvedSpec))
+            .vectorEncoding(vectorEncoder == null ? null : vectorEncoder.toRequestField())
             .build();
     }
 }
