@@ -10,13 +10,21 @@ import org.opensearch.knn.index.VectorDataType;
 import org.opensearch.knn.common.KNNConstants;
 import org.apache.lucene.codecs.hnsw.FlatVectorsReader;
 import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.index.FloatVectorValues;
+import org.apache.lucene.index.VectorEncoding;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexOutput;
 import org.opensearch.knn.KNNTestCase;
 import org.opensearch.knn.index.codec.KNNCodecTestUtil;
+import org.opensearch.knn.memoryoptsearch.FaissIndexTestUtils;
 import org.opensearch.knn.memoryoptsearch.faiss.binary.FaissBinaryHnswIndex;
 import org.opensearch.knn.memoryoptsearch.faiss.binary.FaissBinaryIndex;
 import org.opensearch.knn.memoryoptsearch.faiss.cagra.FaissHNSWCagraIndex;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -237,7 +245,10 @@ public class FaissFlatIndexFactoryTests extends KNNTestCase {
         FaissIdMapIndex idMapIndex = mock(FaissIdMapIndex.class);
         when(idMapIndex.getNestedIndex()).thenReturn(cagraIndex);
 
-        FieldInfo fieldInfo = KNNCodecTestUtil.FieldInfoBuilder.builder("test_field").build();
+        // Byte vectors have no Lucene-backed flat storage to wire in
+        FieldInfo fieldInfo = KNNCodecTestUtil.FieldInfoBuilder.builder("test_field")
+            .addAttribute(KNNConstants.VECTOR_DATA_TYPE_FIELD, VectorDataType.BYTE.getValue())
+            .build();
 
         try {
             FaissFlatIndexFactory.maybeSetFlatBinaryIndex(idMapIndex, fieldInfo, mockReader);
@@ -245,6 +256,24 @@ public class FaissFlatIndexFactoryTests extends KNNTestCase {
         } catch (IllegalStateException e) {
             assertTrue(e.getMessage().contains("CAGRA"));
         }
+    }
+
+    @SneakyThrows
+    public void testMaybeSetFlatIndex_whenCagraWithEmptyFlatVectorsAndFloatField_thenSetsLuceneFloatFlatIndex() {
+        FaissHNSWCagraIndex cagraIndex = new FaissHNSWCagraIndex(FaissHNSWCagraIndex.IHNC);
+        cagraIndex.setFlatVectors(FaissEmptyIndex.INSTANCE);
+
+        FaissIdMapIndex idMapIndex = mock(FaissIdMapIndex.class);
+        when(idMapIndex.getNestedIndex()).thenReturn(cagraIndex);
+
+        FieldInfo fieldInfo = KNNCodecTestUtil.FieldInfoBuilder.builder("test_field")
+            .addAttribute(KNNConstants.VECTOR_DATA_TYPE_FIELD, VectorDataType.FLOAT.getValue())
+            .build();
+
+        FaissFlatIndexFactory.maybeSetFlatBinaryIndex(idMapIndex, fieldInfo, mock(FlatVectorsReader.class));
+
+        assertTrue(cagraIndex.getFlatVectors() instanceof FaissLuceneFloatFlatIndex);
+        assertEquals(VectorEncoding.FLOAT32, cagraIndex.getVectorEncoding());
     }
 
     @SneakyThrows
@@ -258,14 +287,55 @@ public class FaissFlatIndexFactoryTests extends KNNTestCase {
     }
 
     @SneakyThrows
-    public void testCreate_whenFloatField_thenReturnsNull() {
-        // FLOAT keeps its native flat storage, so there is nothing to reconstruct.
+    public void testCreate_whenFloatField_thenReturnsLuceneFloatFlatIndex() {
+        // A graph-only fp32 file (remote build with skip_stored_vectors) reads its vectors from Lucene's .vec.
         FieldInfo fieldInfo = KNNCodecTestUtil.FieldInfoBuilder.builder("test_field")
             .addAttribute(KNNConstants.VECTOR_DATA_TYPE_FIELD, VectorDataType.FLOAT.getValue())
             .build();
         FlatVectorsReader mockReader = mock(FlatVectorsReader.class);
+        FloatVectorValues luceneVectors = mock(FloatVectorValues.class);
+        when(mockReader.getFloatVectorValues("test_field")).thenReturn(luceneVectors);
 
-        assertNull(FaissFlatIndexFactory.createFlatIndex(fieldInfo, mockReader));
+        FaissIndex result = FaissFlatIndexFactory.createFlatIndex(fieldInfo, mockReader);
+
+        assertTrue(result instanceof FaissLuceneFloatFlatIndex);
+        assertEquals(VectorEncoding.FLOAT32, result.getVectorEncoding());
+        assertSame(luceneVectors, result.getFloatValues(null));
+        // Never handed to the binary HNSW graph, which needs a FaissBinaryIndex.
+        assertNull(FaissFlatIndexFactory.createBinaryIndex(fieldInfo, mockReader));
+    }
+
+    @SneakyThrows
+    public void testCreate_whenFloatFieldWithQuantizationConfig_thenReturnsNull() {
+        FieldInfo fieldInfo = KNNCodecTestUtil.FieldInfoBuilder.builder("test_field")
+            .addAttribute(KNNConstants.VECTOR_DATA_TYPE_FIELD, VectorDataType.FLOAT.getValue())
+            .addAttribute(KNNConstants.QFRAMEWORK_CONFIG, "type=binary,bits=1")
+            .build();
+
+        assertNull(FaissFlatIndexFactory.createFlatIndex(fieldInfo, mock(FlatVectorsReader.class)));
+    }
+
+    @SneakyThrows
+    public void testIsGraphOnly() {
+        final byte[] fullFile = FaissIndexTestUtils.readResourceBytes(
+            "data/memoryoptsearch/faiss_cagra_flat_float_300_vectors_768_dims.bin"
+        );
+        try (Directory directory = newFSDirectory(createTempDir())) {
+            writeFile(directory, "full.faiss", fullFile);
+            writeFile(directory, "graph.faiss", FaissIndexTestUtils.withoutFloatStorage(fullFile, 300, 768));
+            writeFile(directory, "unparsed.faiss", "IwFl".getBytes(StandardCharsets.US_ASCII));
+
+            assertFalse(FaissFlatIndexFactory.isGraphOnly(directory, "full.faiss"));
+            assertTrue(FaissFlatIndexFactory.isGraphOnly(directory, "graph.faiss"));
+            // Index types the memory-optimized loader does not parse are left to the native engine
+            assertFalse(FaissFlatIndexFactory.isGraphOnly(directory, "unparsed.faiss"));
+        }
+    }
+
+    private static void writeFile(final Directory directory, final String fileName, final byte[] bytes) throws IOException {
+        try (IndexOutput output = directory.createOutput(fileName, IOContext.DEFAULT)) {
+            output.writeBytes(bytes, bytes.length);
+        }
     }
 
     @SneakyThrows

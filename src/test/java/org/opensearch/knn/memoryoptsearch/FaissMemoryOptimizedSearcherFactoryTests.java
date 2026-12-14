@@ -13,6 +13,14 @@ import org.apache.lucene.codecs.hnsw.FlatVectorsReader;
 import org.apache.lucene.codecs.hnsw.FlatVectorsScorer;
 import org.apache.lucene.codecs.lucene104.Lucene104ScalarQuantizedVectorScorer;
 import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.index.FloatVectorValues;
+import org.apache.lucene.index.KnnVectorValues;
+import org.apache.lucene.search.AcceptDocs;
+import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.TopKnnCollector;
+import org.apache.lucene.search.VectorScorer;
+import org.apache.lucene.search.knn.KnnSearchStrategy;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
@@ -21,6 +29,10 @@ import org.mockito.MockedStatic;
 import org.opensearch.knn.KNNTestCase;
 import org.opensearch.knn.common.KNNConstants;
 import org.opensearch.knn.index.SpaceType;
+import org.opensearch.knn.index.VectorDataType;
+import org.opensearch.knn.index.codec.KNNCodecTestUtil;
+import org.opensearch.knn.index.codec.scorer.NativeEngines990KnnVectorsScorer;
+import org.opensearch.knn.memoryoptsearch.faiss.FaissFlatIndexFactory;
 import org.opensearch.knn.memoryoptsearch.faiss.FaissHNSW;
 import org.opensearch.knn.memoryoptsearch.faiss.FaissIdMapIndex;
 import org.opensearch.knn.memoryoptsearch.faiss.FaissIndex;
@@ -32,6 +44,7 @@ import org.opensearch.knn.memoryoptsearch.faiss.binary.FaissBinaryHnswIndex;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.UUID;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -44,6 +57,10 @@ public class FaissMemoryOptimizedSearcherFactoryTests extends KNNTestCase {
     private static final FlatVectorsScorer LUCENE99_SCORER = FlatVectorScorerUtil.getLucene99FlatVectorsScorer();
     private static final FlatVectorsScorer SQ_SCORER = new Lucene104ScalarQuantizedVectorScorer(LUCENE99_SCORER);
     private static final FlatVectorsScorer SCORER = LUCENE99_SCORER;
+    // The scorer the fp32 flat vectors reader hands out
+    private static final FlatVectorsScorer FLOAT_SCORER = new NativeEngines990KnnVectorsScorer(LUCENE99_SCORER);
+    private static final int NUM_VECTORS = 300;
+    private static final int DIMENSION = 768;
 
     @SneakyThrows
     public void testCreateVectorSearcher_whenScalarQuantizedFieldWith1Bit_thenWiresFlatIndexAndScorer() {
@@ -214,6 +231,106 @@ public class FaissMemoryOptimizedSearcherFactoryTests extends KNNTestCase {
                 assertNotNull(input);
                 input.close();
             }
+        }
+    }
+
+    @SneakyThrows
+    public void testCreateVectorSearcher_whenFloatGraphWithoutStorage_thenSearchesLuceneVectorsLikeFullFile() {
+        // Base-level-only CAGRA starts from random entry points, so only exhaustive search is reproducible there.
+        assertGraphOnlySearchesLikeFullFile("data/memoryoptsearch/faiss_cagra_flat_float_300_vectors_768_dims.bin", NUM_VECTORS);
+        assertGraphOnlySearchesLikeFullFile(
+            "data/memoryoptsearch/faiss_cagra2_multilayer_flat_float_300_vectors_768_dims.bin",
+            10,
+            NUM_VECTORS
+        );
+    }
+
+    /**
+     * Searches the remote-built fp32 index from its full file, and from the graph-only file skip_stored_vectors gets
+     * back with the same vectors served by Lucene's flat vectors reader, and checks both give the same results.
+     */
+    @SneakyThrows
+    private void assertGraphOnlySearchesLikeFullFile(final String resource, final int... ks) {
+        final byte[] fullFile = FaissIndexTestUtils.readResourceBytes(resource);
+        final FieldInfo fieldInfo = KNNCodecTestUtil.FieldInfoBuilder.builder("test_field")
+            .addAttribute(KNNConstants.SPACE_TYPE, SpaceType.L2.getValue())
+            .addAttribute(KNNConstants.VECTOR_DATA_TYPE_FIELD, VectorDataType.FLOAT.getValue())
+            .build();
+        final float[] query = new float[DIMENSION];
+        for (int i = 0; i < DIMENSION; i++) {
+            query[i] = randomFloat();
+        }
+
+        final FaissMemoryOptimizedSearcherFactory factory = new FaissMemoryOptimizedSearcherFactory();
+        try (Directory directory = newFSDirectory(createTempDir())) {
+            writeFile(directory, "full.faiss", fullFile);
+            writeFile(directory, "graph.faiss", FaissIndexTestUtils.withoutFloatStorage(fullFile, NUM_VECTORS, DIMENSION));
+            assertFalse(FaissFlatIndexFactory.isGraphOnly(directory, "full.faiss"));
+            assertTrue(FaissFlatIndexFactory.isGraphOnly(directory, "graph.faiss"));
+
+            try (IndexInput vectorsInput = directory.openInput("full.faiss", IOContext.DEFAULT)) {
+                // Stands in for Lucene's .vec: the same vectors, in graph order, read off disk the same way
+                final FaissIndex vectorsIndex = FaissIndex.load(vectorsInput);
+                final FlatVectorsReader luceneFlatVectors = mock(FlatVectorsReader.class);
+                when(luceneFlatVectors.getFloatVectorValues("test_field")).thenAnswer(
+                    i -> vectorsIndex.getFloatValues(vectorsInput.clone())
+                );
+                when(luceneFlatVectors.getFlatVectorScorer(any())).thenReturn(FLOAT_SCORER);
+                // The full file must not need Lucene's vectors: getFloatVectorValues answers null here
+                final FlatVectorsReader scorerOnly = mock(FlatVectorsReader.class);
+                when(scorerOnly.getFlatVectorScorer(any())).thenReturn(FLOAT_SCORER);
+
+                try (
+                    VectorSearcher full = factory.createVectorSearcher(directory, "full.faiss", fieldInfo, IOContext.DEFAULT, scorerOnly);
+                    VectorSearcher graphOnly = factory.createVectorSearcher(
+                        directory,
+                        "graph.faiss",
+                        fieldInfo,
+                        IOContext.DEFAULT,
+                        luceneFlatVectors
+                    )
+                ) {
+                    graphOnly.warmUp();
+
+                    // k below the vector count walks the graph, k at the vector count scores every vector
+                    for (int k : ks) {
+                        final ScoreDoc[] expected = search(full, query, k);
+                        final ScoreDoc[] actual = search(graphOnly, query, k);
+                        assertEquals(k, actual.length);
+                        for (int i = 0; i < expected.length; i++) {
+                            assertEquals(expected[i].doc, actual[i].doc);
+                            assertEquals(expected[i].score, actual[i].score, 0f);
+                        }
+                    }
+
+                    // Exact search scores the same vectors with the same scorer; one doc per vector, as from the flat vectors
+                    final VectorScorer expected = full.getFloatVectorValues(denseIterator()).scorer(query);
+                    final VectorScorer actual = graphOnly.getFloatVectorValues(denseIterator()).scorer(query);
+                    int scored = 0;
+                    for (int doc = actual.iterator().nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = actual.iterator().nextDoc()) {
+                        assertEquals(doc, expected.iterator().nextDoc());
+                        assertEquals(expected.score(), actual.score(), 0f);
+                        ++scored;
+                    }
+                    assertEquals(NUM_VECTORS, scored);
+                }
+            }
+        }
+    }
+
+    private static KnnVectorValues.DocIndexIterator denseIterator() {
+        return FloatVectorValues.fromFloats(Collections.nCopies(NUM_VECTORS, new float[DIMENSION]), DIMENSION).iterator();
+    }
+
+    private static ScoreDoc[] search(final VectorSearcher searcher, final float[] query, final int k) throws IOException {
+        final TopKnnCollector collector = new TopKnnCollector(k, Integer.MAX_VALUE, KnnSearchStrategy.Hnsw.DEFAULT);
+        searcher.search(query, collector, AcceptDocs.fromLiveDocs(null, NUM_VECTORS));
+        return collector.topDocs().scoreDocs;
+    }
+
+    private static void writeFile(final Directory directory, final String fileName, final byte[] bytes) throws IOException {
+        try (IndexOutput output = directory.createOutput(fileName, IOContext.DEFAULT)) {
+            output.writeBytes(bytes, bytes.length);
         }
     }
 

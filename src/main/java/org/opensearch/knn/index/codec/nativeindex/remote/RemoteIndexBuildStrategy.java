@@ -25,6 +25,7 @@ import org.opensearch.knn.index.VectorDataType;
 import org.opensearch.knn.index.codec.nativeindex.IndexBuildAbortedException;
 import org.opensearch.knn.index.codec.nativeindex.NativeIndexBuildStrategy;
 import org.opensearch.knn.index.codec.nativeindex.model.BuildIndexParams;
+import org.opensearch.knn.index.engine.Encoder;
 import org.opensearch.knn.index.engine.KNNLibraryIndexingContext;
 import org.opensearch.knn.index.engine.ResolvedIndexSpec;
 import org.opensearch.knn.index.remote.RemoteIndexWaiter;
@@ -414,9 +415,24 @@ public class RemoteIndexBuildStrategy implements NativeIndexBuildStrategy {
      * Determines whether the Remote Vector Index Builder (RVIB) should skip writing flat vector storage (IO_FLAG_SKIP_STORAGE).
      * When true, the RVIB writes only the HNSW graph, and the data node stitches it with locally-stored
      * flat vectors at search time via {@link org.opensearch.knn.memoryoptsearch.faiss.FaissFlatIndexFactory}.
+     *
+     * <p>Only fields the memory-optimized reader searches can do without the stored vectors, mirroring
+     * {@link org.opensearch.knn.index.engine.MemoryOptimizedSearchSupportSpec#isSupportedFieldType}: the native (JNI)
+     * engine reads its vectors from the faiss file. Of those, SQ multi-bit reads its codes from Lucene's .veq and fp32
+     * FLAT reads Lucene's .vec. Other types keep the faiss copy: for fp16 SQ it is the half-size copy the user chose
+     * (Lucene's .vec is fp32), and half_float, byte and binary are not wired to Lucene's flat vectors on the read side.
      */
-    private static boolean shouldSkipStoredVectors(final VectorDataType vectorDataType, @NonNull final ResolvedIndexSpec resolvedSpec) {
-        return resolvedSpec.isFaissSQMultiBit();
+    @VisibleForTesting
+    static boolean shouldSkipStoredVectors(@NonNull final IndexSettings indexSettings, @NonNull final ResolvedIndexSpec resolvedSpec) {
+        if (resolvedSpec.isFaissSQMultiBit()) {
+            return true;
+        }
+        final boolean memoryOptimizedSearch = resolvedSpec.isMemoryOptimizedEligible()
+            && (KNNSettings.MEMORY_OPTIMIZED_KNN_SEARCH_MODE_SETTING.get(indexSettings.getSettings())
+                || resolvedSpec.requiresMemoryOptimizedSearchForOnDisk());
+        return memoryOptimizedSearch
+            && resolvedSpec.getEncoderType() == Encoder.EncoderType.FLAT
+            && resolvedSpec.getVectorDataType() == VectorDataType.FLOAT;
     }
 
     /**
@@ -464,7 +480,7 @@ public class RemoteIndexBuildStrategy implements NativeIndexBuildStrategy {
             .vectorDataType(vectorDataType)
             .engine(indexInfo.getKnnEngine().getName())
             .indexParameters(indexInfo.getKnnEngine().createRemoteIndexingParameters(parameters))
-            .skipStoredVectors(shouldSkipStoredVectors(indexInfo.getVectorDataType(), resolvedSpec))
+            .skipStoredVectors(shouldSkipStoredVectors(indexSettings, resolvedSpec))
             .build();
     }
 }

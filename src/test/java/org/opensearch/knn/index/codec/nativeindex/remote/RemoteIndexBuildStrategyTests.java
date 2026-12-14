@@ -15,7 +15,9 @@ import org.opensearch.common.SetOnce;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
 import org.opensearch.common.blobstore.BlobStore;
+import org.opensearch.cluster.ClusterName;
 import org.opensearch.common.settings.ClusterSettings;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.index.Index;
 import org.opensearch.index.IndexSettings;
@@ -29,6 +31,7 @@ import org.opensearch.knn.index.engine.Encoder;
 import org.opensearch.knn.index.engine.KNNEngine;
 import org.opensearch.knn.index.engine.ResolvedIndexSpec;
 import org.opensearch.knn.index.mapper.CompressionLevel;
+import org.opensearch.knn.index.mapper.Mode;
 import org.opensearch.knn.index.store.IndexOutputWithBuffer;
 import org.opensearch.knn.index.vectorvalues.KNNVectorValuesFactory;
 import org.opensearch.knn.plugin.stats.KNNRemoteIndexBuildValue;
@@ -595,6 +598,98 @@ public class RemoteIndexBuildStrategyTests extends RemoteIndexBuildTests {
         );
         assertEquals(VectorDataType.HALF_FLOAT.getValue(), request.getVectorDataType());
         assertTrue(request.isSkipStoredVectors());
+    }
+
+    public void testShouldSkipStoredVectors() {
+        final IndexSettings mosOff = createTestIndexSettings();
+        final IndexSettings mosOn = mock(IndexSettings.class);
+        when(mosOn.getSettings()).thenReturn(Settings.builder().put(KNNSettings.MEMORY_OPTIMIZED_KNN_SEARCH_MODE, true).build());
+        final ResolvedIndexSpec fp32Flat = remoteSpec(
+            Encoder.EncoderType.FLAT,
+            Encoder.QuantizationBits.FULL_PRECISION,
+            VectorDataType.FLOAT
+        );
+
+        // fp32: graph-only exactly when the memory-optimized reader, which reads Lucene's .vec, searches the field
+        assertTrue(RemoteIndexBuildStrategy.shouldSkipStoredVectors(mosOn, fp32Flat));
+        assertFalse(RemoteIndexBuildStrategy.shouldSkipStoredVectors(mosOff, fp32Flat));
+        // on_disk 1x always uses memory-optimized search
+        final ResolvedIndexSpec onDisk1x = fp32Flat.toBuilder().mode(Mode.ON_DISK).compressionLevel(CompressionLevel.x1).build();
+        assertTrue(RemoteIndexBuildStrategy.shouldSkipStoredVectors(mosOff, onDisk1x));
+
+        for (IndexSettings indexSettings : new IndexSettings[] { mosOff, mosOn }) {
+            // SQ multi-bit always uses memory-optimized search and reads its codes from Lucene's .veq
+            for (Encoder.QuantizationBits bits : new Encoder.QuantizationBits[] {
+                Encoder.QuantizationBits.ONE,
+                Encoder.QuantizationBits.TWO,
+                Encoder.QuantizationBits.FOUR }) {
+                assertTrue(
+                    RemoteIndexBuildStrategy.shouldSkipStoredVectors(
+                        indexSettings,
+                        remoteSpec(Encoder.EncoderType.SQ, bits, VectorDataType.FLOAT)
+                    )
+                );
+            }
+            assertTrue(
+                RemoteIndexBuildStrategy.shouldSkipStoredVectors(
+                    indexSettings,
+                    remoteSpec(Encoder.EncoderType.SQ, Encoder.QuantizationBits.ONE, VectorDataType.HALF_FLOAT)
+                )
+            );
+
+            // fp16 SQ keeps its half-size faiss copy; half_float, byte and binary are not read from Lucene's flat vectors
+            assertFalse(
+                RemoteIndexBuildStrategy.shouldSkipStoredVectors(
+                    indexSettings,
+                    remoteSpec(Encoder.EncoderType.SQ, Encoder.QuantizationBits.SIXTEEN, VectorDataType.FLOAT)
+                )
+            );
+            for (VectorDataType dataType : new VectorDataType[] { VectorDataType.HALF_FLOAT, VectorDataType.BYTE, VectorDataType.BINARY }) {
+                assertFalse(
+                    RemoteIndexBuildStrategy.shouldSkipStoredVectors(
+                        indexSettings,
+                        remoteSpec(Encoder.EncoderType.FLAT, Encoder.QuantizationBits.FULL_PRECISION, dataType)
+                    )
+                );
+            }
+        }
+    }
+
+    public void testBuildRequestFloatFlat_whenMemoryOptimizedSearch_thenSkipStoredVectors() throws IOException {
+        final IndexSettings indexSettings = mock(IndexSettings.class);
+        when(indexSettings.getSettings()).thenReturn(
+            Settings.builder()
+                .put(ClusterName.CLUSTER_NAME_SETTING.getKey(), TEST_CLUSTER)
+                .put(KNNSettings.MEMORY_OPTIMIZED_KNN_SEARCH_MODE, true)
+                .build()
+        );
+        RemoteBuildRequest request = RemoteIndexBuildStrategy.buildRemoteBuildRequest(
+            indexSettings,
+            buildIndexParams,
+            createTestRepositoryMetadata(),
+            MOCK_FULL_PATH,
+            getMockParameterMap(),
+            remoteSpec(Encoder.EncoderType.FLAT, Encoder.QuantizationBits.FULL_PRECISION, VectorDataType.FLOAT)
+        );
+        assertEquals(VectorDataType.FLOAT.getValue(), request.getVectorDataType());
+        assertTrue(request.isSkipStoredVectors());
+    }
+
+    private static ResolvedIndexSpec remoteSpec(
+        final Encoder.EncoderType encoderType,
+        final Encoder.QuantizationBits bits,
+        final VectorDataType vectorDataType
+    ) {
+        final ResolvedIndexSpec spec = ResolvedIndexSpec.builder()
+            .engine(KNNEngine.FAISS)
+            .methodName(METHOD_HNSW)
+            .encoderType(encoderType)
+            .quantizationBits(bits)
+            .vectorDataType(vectorDataType)
+            .dimension(2)
+            .build();
+        assertTrue(spec.supportsRemoteIndexBuild());
+        return spec;
     }
 
     private BuildIndexParams halfFloatBuildIndexParams() {

@@ -14,16 +14,19 @@ package org.opensearch.knn.index.memory;
 import lombok.extern.log4j.Log4j2;
 import org.apache.lucene.store.Directory;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.knn.index.KNNSettings;
 import org.opensearch.knn.index.codec.util.NativeMemoryCacheKeyHelper;
 import org.opensearch.knn.index.engine.qframe.QuantizationConfig;
 import org.opensearch.knn.index.util.IndexUtil;
 import org.opensearch.knn.jni.JNIService;
+import org.opensearch.knn.memoryoptsearch.faiss.FaissFlatIndexFactory;
 import org.opensearch.knn.index.engine.KNNEngine;
 import org.opensearch.knn.training.TrainingDataConsumer;
 import org.opensearch.knn.training.VectorReader;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -90,6 +93,20 @@ public interface NativeMemoryLoadStrategy<T extends NativeMemoryAllocation, U ex
                 throw new IllegalStateException("Index [" + indexEntryContext.getOpenSearchIndexName() + "] is not preloaded");
             }
             try (indexEntryContext) {
+                // A graph-only file (e.g. remote build with skip_stored_vectors) has no vectors for the native engine,
+                // so searching it would crash the JVM. It can only be searched while memory-optimized search is on.
+                if (knnEngine == KNNEngine.FAISS && FaissFlatIndexFactory.isGraphOnly(directory, vectorFileName)) {
+                    throw new IllegalStateException(
+                        String.format(
+                            Locale.ROOT,
+                            "[%s] holds only the HNSW graph; its vectors are in Lucene's flat vectors file, which only "
+                                + "memory-optimized search reads. Set [%s] to true on index [%s] to search it.",
+                            vectorFileName,
+                            KNNSettings.MEMORY_OPTIMIZED_KNN_SEARCH_MODE,
+                            indexEntryContext.getOpenSearchIndexName()
+                        )
+                    );
+                }
                 final long indexAddress = JNIService.loadIndex(
                     indexEntryContext.indexInputWithBuffer,
                     indexEntryContext.getParameters(),

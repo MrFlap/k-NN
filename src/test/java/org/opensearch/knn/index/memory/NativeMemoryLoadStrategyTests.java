@@ -13,11 +13,14 @@ package org.opensearch.knn.index.memory;
 
 import com.google.common.collect.ImmutableMap;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexOutput;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.knn.KNNTestCase;
 import org.opensearch.knn.TestUtils;
 import org.opensearch.knn.common.KNNConstants;
+import org.opensearch.knn.index.KNNSettings;
 import org.opensearch.knn.index.VectorDataType;
 import org.opensearch.knn.index.engine.qframe.QuantizationConfig;
 import org.opensearch.knn.jni.JNICommons;
@@ -25,6 +28,7 @@ import org.opensearch.knn.jni.JNIService;
 import org.opensearch.knn.index.query.KNNQueryResult;
 import org.opensearch.knn.index.SpaceType;
 import org.opensearch.knn.index.engine.KNNEngine;
+import org.opensearch.knn.memoryoptsearch.FaissIndexTestUtils;
 import org.opensearch.knn.training.FloatTrainingDataConsumer;
 import org.opensearch.knn.training.VectorReader;
 
@@ -78,6 +82,33 @@ public class NativeMemoryLoadStrategyTests extends KNNTestCase {
             Arrays.fill(query, numVectors + 1);
             KNNQueryResult[] results = JNIService.queryIndex(indexAllocation.getMemoryAddress(), query, 2, null, knnEngine, null, 0, null);
             assertTrue(results.length > 0);
+        }
+    }
+
+    public void testIndexLoadStrategy_whenFaissGraphOnly_thenThrowsBeforeNativeLoad() throws IOException {
+        // A graph-only file (remote build with skip_stored_vectors) left behind after memory-optimized search was
+        // turned off: the native engine must never load it, since searching it would dereference the missing storage.
+        final byte[] fullFile = FaissIndexTestUtils.readResourceBytes(
+            "data/memoryoptsearch/faiss_cagra_flat_float_300_vectors_768_dims.bin"
+        );
+        final byte[] graphOnlyFile = FaissIndexTestUtils.withoutFloatStorage(fullFile, 300, 768);
+        try (Directory luceneDirectory = newFSDirectory(createTempDir())) {
+            final String indexFileName = "_0_165_test_field" + KNNEngine.FAISS.getExtension();
+            try (IndexOutput output = luceneDirectory.createOutput(indexFileName, IOContext.DEFAULT)) {
+                output.writeBytes(graphOnlyFile, graphOnlyFile.length);
+            }
+            final NativeMemoryEntryContext.IndexEntryContext indexEntryContext = new NativeMemoryEntryContext.IndexEntryContext(
+                luceneDirectory,
+                TestUtils.createFakeNativeMamoryCacheKey(indexFileName),
+                NativeMemoryLoadStrategy.IndexLoadStrategy.getInstance(),
+                ImmutableMap.of(KNNConstants.SPACE_TYPE, SpaceType.L2.getValue()),
+                "test"
+            );
+            indexEntryContext.open();
+
+            final IllegalStateException e = expectThrows(IllegalStateException.class, indexEntryContext::load);
+            assertTrue(e.getMessage(), e.getMessage().contains(KNNSettings.MEMORY_OPTIMIZED_KNN_SEARCH_MODE));
+            assertFalse(indexEntryContext.isIndexGraphFileOpened());
         }
     }
 

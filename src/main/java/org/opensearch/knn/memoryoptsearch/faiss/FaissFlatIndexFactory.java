@@ -10,13 +10,18 @@ import java.util.Locale;
 import lombok.experimental.UtilityClass;
 import org.apache.lucene.codecs.hnsw.FlatVectorsReader;
 import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
 import org.opensearch.knn.common.FieldInfoExtractor;
 import org.opensearch.knn.index.SpaceType;
+import org.opensearch.knn.index.VectorDataType;
 import org.opensearch.knn.index.engine.Encoder.QuantizationBits;
 import org.opensearch.knn.memoryoptsearch.faiss.binary.FaissBinaryHnswIndex;
 import org.opensearch.knn.memoryoptsearch.faiss.binary.FaissBinaryIndex;
 import org.opensearch.knn.memoryoptsearch.faiss.cagra.FaissHNSWCagraIndex;
 
+import java.io.IOException;
 import java.util.Arrays;
 
 /**
@@ -32,15 +37,45 @@ public class FaissFlatIndexFactory {
      * does not require externally-provided flat storage.
      *
      * <p>Supports the SQ memory-optimized-search path for bits in {1, 2, 4} — for all of these the
-     * .faiss file holds only the HNSW graph and the quantized codes live in Lucene's flat .veq file.
-     * To add support for other flat storage types (e.g., fp32 flat), add new conditions here.
+     * .faiss file holds only the HNSW graph and the quantized codes live in Lucene's flat .veq file —
+     * and plain fp32 fields (remote build with skip_stored_vectors), whose vectors live in Lucene's .vec.
+     * To add support for other flat storage types, add new conditions here.
      */
     static FaissIndex createFlatIndex(final FieldInfo fieldInfo, final FlatVectorsReader flatVectorsReader) {
-        if (FieldInfoExtractor.isSQField(fieldInfo)
-            && QuantizationBits.isSQCodedBits(FieldInfoExtractor.extractSQConfig(fieldInfo).getBits())) {
-            return new FaissScalarQuantizedFlatIndex(flatVectorsReader, fieldInfo.getName());
+        if (FieldInfoExtractor.isSQField(fieldInfo)) {
+            if (QuantizationBits.isSQCodedBits(FieldInfoExtractor.extractSQConfig(fieldInfo).getBits())) {
+                return new FaissScalarQuantizedFlatIndex(flatVectorsReader, fieldInfo.getName());
+            }
+            return null;
+        }
+        if (FieldInfoExtractor.extractVectorDataType(fieldInfo) == VectorDataType.FLOAT
+            && FieldInfoExtractor.hasQuantizationConfig(fieldInfo) == false) {
+            return new FaissLuceneFloatFlatIndex(flatVectorsReader, fieldInfo.getName());
         }
         return null;
+    }
+
+    /**
+     * Whether the FAISS file holds an HNSW graph without its flat storage (IO_FLAG_SKIP_STORAGE). Only the
+     * memory-optimized searcher, which wires in Lucene's flat vectors, can search such a file: the native engine
+     * would dereference the missing storage. Files this loader cannot parse (e.g. IVF, PQ) are reported as not
+     * graph-only, since every graph-only file k-NN writes or asks the remote builder for is one it parses.
+     */
+    public static boolean isGraphOnly(final Directory directory, final String fileName) throws IOException {
+        try (IndexInput input = directory.openInput(fileName, IOContext.READONCE)) {
+            final FaissIndex faissIndex;
+            try {
+                faissIndex = FaissIndex.load(input);
+            } catch (RuntimeException | IOException e) {
+                return false;
+            }
+            if (faissIndex instanceof FaissIdMapIndex idMapIndex) {
+                final FaissIndex nested = idMapIndex.getNestedIndex();
+                return (nested instanceof FaissBinaryHnswIndex binaryHnswIndex && binaryHnswIndex.getStorage() == null)
+                    || (nested instanceof AbstractFaissHNSWIndex hnswIndex && FaissEmptyIndex.isEmptyIndex(hnswIndex.getFlatVectors()));
+            }
+            return false;
+        }
     }
 
     /**
