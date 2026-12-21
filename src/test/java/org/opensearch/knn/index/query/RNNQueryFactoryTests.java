@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import org.apache.lucene.document.IntPoint;
 import org.apache.lucene.search.ByteVectorSimilarityQuery;
 import org.apache.lucene.search.FloatVectorSimilarityQuery;
 import org.apache.lucene.search.Query;
@@ -28,6 +29,8 @@ import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.index.query.TermQueryBuilder;
+import org.opensearch.search.approximate.ApproximatePointRangeQuery;
+import org.opensearch.search.approximate.ApproximateScoreQuery;
 import org.mockito.MockedStatic;
 import org.opensearch.knn.KNNTestCase;
 import org.opensearch.Version;
@@ -212,6 +215,65 @@ public class RNNQueryFactoryTests extends KNNTestCase {
                 .build();
             Query query = RNNQueryFactory.create(createQueryRequest);
             assertEquals(FloatVectorSimilarityQuery.Adaptive.class, query.getClass());
+        }
+    }
+
+    public void testCreate_whenLuceneWithApproximateFilter_thenUsesOriginalFilterQuery() throws Exception {
+        // A bare range filter reaches k-NN wrapped for core's approximation framework, which would cap the
+        // Lucene radial filter at track_total_hits matches.
+        final Query originalFilter = IntPoint.newRangeQuery("r", 0, 4999);
+        final ApproximateScoreQuery approximateFilter = new ApproximateScoreQuery(
+            originalFilter,
+            new ApproximatePointRangeQuery("r", IntPoint.pack(0).bytes, IntPoint.pack(4999).bytes, 1, bytes -> "")
+        );
+        final QueryBuilder filter = mock(QueryBuilder.class);
+        when(filter.toQuery(any())).thenReturn(approximateFilter);
+
+        final List<KNNEngine> luceneEngines = Arrays.stream(KNNEngine.values())
+            .filter(knnEngine -> !KNNEngine.getEnginesThatCreateCustomSegmentFiles().contains(knnEngine))
+            .collect(Collectors.toList());
+        for (KNNEngine knnEngine : luceneEngines) {
+            final RNNQueryFactory.CreateQueryRequest floatRequest = RNNQueryFactory.CreateQueryRequest.builder()
+                .knnEngine(knnEngine)
+                .indexName(testIndexName)
+                .fieldName(testFieldName)
+                .vector(testQueryVector)
+                .vectorDataType(VectorDataType.FLOAT)
+                .context(mock(QueryShardContext.class))
+                .filter(filter)
+                .radius(testRadius)
+                .build();
+            assertEquals(
+                new FloatVectorSimilarityQuery.Adaptive(
+                    testFieldName,
+                    testQueryVector,
+                    testRadius,
+                    DEFAULT_LUCENE_RADIAL_SEARCH_DECAY,
+                    originalFilter
+                ),
+                RNNQueryFactory.create(floatRequest)
+            );
+
+            final RNNQueryFactory.CreateQueryRequest byteRequest = RNNQueryFactory.CreateQueryRequest.builder()
+                .knnEngine(knnEngine)
+                .indexName(testIndexName)
+                .fieldName(testFieldName)
+                .byteVector(testByteQueryVector)
+                .vectorDataType(VectorDataType.BYTE)
+                .context(mock(QueryShardContext.class))
+                .filter(filter)
+                .radius(testRadius)
+                .build();
+            assertEquals(
+                new ByteVectorSimilarityQuery.Adaptive(
+                    testFieldName,
+                    testByteQueryVector,
+                    testRadius,
+                    DEFAULT_LUCENE_RADIAL_SEARCH_DECAY,
+                    originalFilter
+                ),
+                RNNQueryFactory.create(byteRequest)
+            );
         }
     }
 
