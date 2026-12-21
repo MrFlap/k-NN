@@ -22,6 +22,7 @@ import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.index.search.NestedHelper;
 import org.opensearch.index.search.OpenSearchToParentBlockJoinQuery;
+import org.opensearch.search.approximate.ApproximateScoreQuery;
 import org.opensearch.knn.index.SpaceType;
 import org.opensearch.knn.index.VectorDataType;
 import org.opensearch.knn.index.engine.KNNEngine;
@@ -117,7 +118,7 @@ public abstract class BaseQueryFactory {
             }
         }
 
-        final Query filterQuery;
+        Query filterQuery;
         try {
             filterQuery = createQueryRequest.getFilter().get().toQuery(queryShardContext);
         } catch (IOException e) {
@@ -128,6 +129,12 @@ public abstract class BaseQueryFactory {
                 queryShardContext.nestedScope().nextLevel(objectMapper);
                 nestedLevelStack.pop();
             }
+        }
+
+        // A bare ApproximateScoreQuery handed to IndexSearcher#rewrite (as Lucene's vector similarity query does) gets
+        // approximated to the request's top hits, silently dropping filter matches. A filter needs every match.
+        if (filterQuery instanceof ApproximateScoreQuery approximateScoreQuery) {
+            filterQuery = approximateScoreQuery.getOriginalQuery();
         }
 
         if (filterQuery != null && queryShardContext.getParentFilter() != null) {
