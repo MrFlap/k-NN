@@ -41,6 +41,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.opensearch.knn.common.FieldInfoExtractor;
 import org.opensearch.knn.index.KNNSettings;
+import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.knn.index.SpaceType;
 import org.opensearch.knn.index.VectorDataType;
 import org.opensearch.knn.index.codec.KNN990Codec.QuantizationConfigKNNCollector;
@@ -48,7 +49,10 @@ import org.opensearch.knn.index.codec.KNNCodecVersion;
 import org.opensearch.knn.index.codec.util.KNNCodecUtil;
 import org.opensearch.knn.index.codec.util.KNNVectorAsCollectionOfFloatsSerializer;
 import org.opensearch.knn.index.engine.KNNEngine;
+import org.opensearch.knn.index.engine.KNNMethodConfigContext;
+import org.opensearch.knn.index.engine.KNNMethodContext;
 import org.opensearch.knn.index.engine.MethodComponentContext;
+import org.opensearch.knn.index.util.IndexHyperParametersUtil;
 import org.opensearch.knn.index.quantizationservice.QuantizationService;
 import org.opensearch.knn.index.query.exactsearch.ExactSearcher;
 import org.opensearch.knn.index.vectorvalues.KNNVectorValues;
@@ -97,12 +101,99 @@ import static org.opensearch.knn.KNNRestTestCase.INDEX_NAME;
 import static org.opensearch.knn.common.KNNConstants.INDEX_DESCRIPTION_PARAMETER;
 import static org.opensearch.knn.common.KNNConstants.KNN_ENGINE;
 import static org.opensearch.knn.common.KNNConstants.MODEL_ID;
+import static org.opensearch.knn.common.KNNConstants.METHOD_HNSW;
+import static org.opensearch.knn.common.KNNConstants.METHOD_PARAMETER_EF_SEARCH;
 import static org.opensearch.knn.common.KNNConstants.PARAMETERS;
 import static org.opensearch.knn.common.KNNConstants.SPACE_TYPE;
 import static org.opensearch.knn.common.KNNConstants.VECTOR_DATA_TYPE_FIELD;
 import static org.opensearch.knn.utils.TopDocsTestUtils.buildTopDocs;
 
 public class KNNWeightTests extends KNNWeightTestCase {
+    public void testScaleEfSearchForFilter() {
+        final FieldInfo hnswField = mock(FieldInfo.class);
+        when(hnswField.attributes()).thenReturn(
+            Map.of(PARAMETERS, "{\"name\":\"hnsw\",\"parameters\":{\"ef_search\":256,\"ef_construction\":128,\"m\":16}}")
+        );
+        final FieldInfo ivfField = mock(FieldInfo.class);
+        when(ivfField.attributes()).thenReturn(Map.of(PARAMETERS, "{\"name\":\"ivf\",\"parameters\":{\"nlist\":4,\"nprobes\":2}}"));
+        final FieldInfo noParametersField = mock(FieldInfo.class);
+        when(noParametersField.attributes()).thenReturn(Map.of());
+
+        // ef_search 100 already covers k / selectivity = 10 / 0.2 = 50: unchanged, other parameters kept
+        assertEquals(
+            Map.of(METHOD_PARAMETER_EF_SEARCH, 100, "nprobes", 3),
+            DefaultKNNWeight.scaleEfSearchForFilter(Map.of(METHOD_PARAMETER_EF_SEARCH, 100, "nprobes", 3), hnswField, 10, 2_000, 10_000)
+        );
+        // Raised to k / selectivity = 100 / 0.2 = 500
+        assertEquals(
+            Map.of(METHOD_PARAMETER_EF_SEARCH, 500),
+            DefaultKNNWeight.scaleEfSearchForFilter(Map.of(METHOD_PARAMETER_EF_SEARCH, 100), hnswField, 100, 2_000, 10_000)
+        );
+        // Rounded up: 10 / 0.3 = 33.3 -> 34
+        assertEquals(
+            Map.of(METHOD_PARAMETER_EF_SEARCH, 34),
+            DefaultKNNWeight.scaleEfSearchForFilter(Map.of(METHOD_PARAMETER_EF_SEARCH, 20), hnswField, 10, 3_000, 10_000)
+        );
+        // No query ef_search: starts from the ef_search the graph was built with (256), raised to 100 / 0.1 = 1000
+        assertEquals(
+            Map.of(METHOD_PARAMETER_EF_SEARCH, 1_000),
+            DefaultKNNWeight.scaleEfSearchForFilter(null, hnswField, 100, 10_000, 100_000)
+        );
+        // Capped at the filter cardinality: 100 / 0.005 = 20000 -> 500
+        assertEquals(
+            Map.of(METHOD_PARAMETER_EF_SEARCH, 500),
+            DefaultKNNWeight.scaleEfSearchForFilter(Map.of(METHOD_PARAMETER_EF_SEARCH, 100), hnswField, 100, 500, 100_000)
+        );
+        // Never below ef_search, even when the cardinality is smaller than it
+        assertEquals(
+            Map.of(METHOD_PARAMETER_EF_SEARCH, 2_000),
+            DefaultKNNWeight.scaleEfSearchForFilter(Map.of(METHOD_PARAMETER_EF_SEARCH, 2_000), hnswField, 100, 1_000, 100_000)
+        );
+        assertEquals(Map.of(METHOD_PARAMETER_EF_SEARCH, 256), DefaultKNNWeight.scaleEfSearchForFilter(null, hnswField, 100, 200, 100_000));
+        // k * maxDoc would overflow an int
+        assertEquals(
+            Map.of(METHOD_PARAMETER_EF_SEARCH, 1_000_000),
+            DefaultKNNWeight.scaleEfSearchForFilter(
+                Map.of(METHOD_PARAMETER_EF_SEARCH, 100),
+                hnswField,
+                10_000,
+                1_000_000,
+                Integer.MAX_VALUE
+            )
+        );
+        // No ef_search to scale: parameters are passed through untouched
+        assertNull(DefaultKNNWeight.scaleEfSearchForFilter(null, ivfField, 10, 2_000, 10_000));
+        assertNull(DefaultKNNWeight.scaleEfSearchForFilter(null, noParametersField, 10, 2_000, 10_000));
+        final Map<String, ?> nprobes = Map.of("nprobes", 3);
+        assertSame(nprobes, DefaultKNNWeight.scaleEfSearchForFilter(nprobes, ivfField, 10, 2_000, 10_000));
+    }
+
+    @SneakyThrows
+    public void testScaleEfSearchForFilter_whenFieldHasDefaultFaissHnswParameters_thenReadsDefaultEfSearch() {
+        // The PARAMETERS attribute exactly as FaissFieldStrategy writes it for a mapping without ef_search
+        final KNNMethodContext knnMethodContext = new KNNMethodContext(
+            KNNEngine.FAISS,
+            SpaceType.L2,
+            new MethodComponentContext(METHOD_HNSW, Map.of())
+        );
+        final KNNMethodConfigContext knnMethodConfigContext = KNNMethodConfigContext.builder()
+            .versionCreated(org.opensearch.Version.CURRENT)
+            .dimension(8)
+            .vectorDataType(VectorDataType.FLOAT)
+            .build();
+        final Map<String, Object> libraryParameters = KNNEngine.FAISS.getKNNLibraryIndexingContext(knnMethodContext, knnMethodConfigContext)
+            .getLibraryParameters();
+        final FieldInfo fieldInfo = mock(FieldInfo.class);
+        when(fieldInfo.attributes()).thenReturn(Map.of(PARAMETERS, XContentFactory.jsonBuilder().map(libraryParameters).toString()));
+
+        // k / selectivity = 10 / 0.5 = 20 is below the default, so the default ef_search is passed as is
+        final int defaultEfSearch = IndexHyperParametersUtil.getHNSWEFSearchValue(org.opensearch.Version.CURRENT);
+        assertEquals(
+            Map.of(METHOD_PARAMETER_EF_SEARCH, defaultEfSearch),
+            DefaultKNNWeight.scaleEfSearchForFilter(null, fieldInfo, 10, 50_000, 100_000)
+        );
+    }
+
     public void testSearchUsesWrappedFieldView() throws IOException {
         final KNNQuery query = new KNNQuery(FIELD_NAME, QUERY_VECTOR, K, INDEX_NAME, null);
         final KNNWeight knnWeight = new DefaultKNNWeight(query, 1.0f, null);
@@ -486,12 +577,22 @@ public class KNNWeightTests extends KNNWeightTestCase {
 
     @SneakyThrows
     public void testANNWithFilterQuery_whenDoingANN_thenSuccess() {
-        validateANNWithFilterQuery_whenDoingANN_thenSuccess(false);
+        validateANNWithFilterQuery_whenDoingANN_thenSuccess(false, HNSW_METHOD_PARAMETERS, HNSW_METHOD_PARAMETERS);
+    }
+
+    @SneakyThrows
+    public void testANNWithFilterQuery_whenEfSearchBelowKOverSelectivity_thenRaisesEfSearch() {
+        // 6 of 7 docs pass with k = 3: ef_search 1 (searched as k = 3) is raised to ceil(3 * 7 / 6) = 4
+        validateANNWithFilterQuery_whenDoingANN_thenSuccess(
+            false,
+            Map.of(METHOD_PARAMETER_EF_SEARCH, 1),
+            Map.of(METHOD_PARAMETER_EF_SEARCH, 4)
+        );
     }
 
     @SneakyThrows
     public void testANNWithFilterQuery_whenDoingANNBinary_thenSuccess() {
-        validateANNWithFilterQuery_whenDoingANN_thenSuccess(true);
+        validateANNWithFilterQuery_whenDoingANN_thenSuccess(true, HNSW_METHOD_PARAMETERS, HNSW_METHOD_PARAMETERS);
     }
 
     @SneakyThrows
@@ -599,7 +700,11 @@ public class KNNWeightTests extends KNNWeightTestCase {
         }
     }
 
-    public void validateANNWithFilterQuery_whenDoingANN_thenSuccess(final boolean isBinary) throws IOException {
+    public void validateANNWithFilterQuery_whenDoingANN_thenSuccess(
+        final boolean isBinary,
+        final Map<String, ?> queryMethodParameters,
+        final Map<String, ?> expectedMethodParameters
+    ) throws IOException {
         // Given
         int k = 3;
         final int[] filterDocIds = new int[] { 0, 1, 2, 3, 4, 5 };
@@ -613,7 +718,7 @@ public class KNNWeightTests extends KNNWeightTestCase {
                     anyLong(),
                     eq(BYTE_QUERY_VECTOR),
                     eq(k),
-                    eq(HNSW_METHOD_PARAMETERS),
+                    eq(expectedMethodParameters),
                     any(),
                     eq(filterBitSet.getBits()),
                     anyInt(),
@@ -626,7 +731,7 @@ public class KNNWeightTests extends KNNWeightTestCase {
                     anyLong(),
                     eq(QUERY_VECTOR),
                     eq(k),
-                    eq(HNSW_METHOD_PARAMETERS),
+                    eq(expectedMethodParameters),
                     any(),
                     eq(filterBitSet.getBits()),
                     anyInt(),
@@ -656,7 +761,7 @@ public class KNNWeightTests extends KNNWeightTestCase {
                 .k(k)
                 .indexName(INDEX_NAME)
                 .filterQuery(FILTER_QUERY)
-                .methodParameters(HNSW_METHOD_PARAMETERS)
+                .methodParameters(queryMethodParameters)
                 .build()
             : KNNQuery.builder()
                 .field(FIELD_NAME)
@@ -664,7 +769,7 @@ public class KNNWeightTests extends KNNWeightTestCase {
                 .k(k)
                 .indexName(INDEX_NAME)
                 .filterQuery(FILTER_QUERY)
-                .methodParameters(HNSW_METHOD_PARAMETERS)
+                .methodParameters(queryMethodParameters)
                 .build();
 
         final Weight filterQueryWeight = mock(Weight.class);
@@ -704,7 +809,7 @@ public class KNNWeightTests extends KNNWeightTestCase {
                     anyLong(),
                     eq(BYTE_QUERY_VECTOR),
                     eq(k),
-                    eq(HNSW_METHOD_PARAMETERS),
+                    eq(expectedMethodParameters),
                     any(),
                     any(),
                     anyInt(),
@@ -714,7 +819,16 @@ public class KNNWeightTests extends KNNWeightTestCase {
             );
         } else {
             jniServiceMockedStatic.verify(
-                () -> JNIService.queryIndex(anyLong(), eq(QUERY_VECTOR), eq(k), eq(HNSW_METHOD_PARAMETERS), any(), any(), anyInt(), any()),
+                () -> JNIService.queryIndex(
+                    anyLong(),
+                    eq(QUERY_VECTOR),
+                    eq(k),
+                    eq(expectedMethodParameters),
+                    any(),
+                    any(),
+                    anyInt(),
+                    any()
+                ),
                 times(1)
             );
         }
