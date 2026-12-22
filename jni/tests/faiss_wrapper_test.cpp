@@ -1102,6 +1102,7 @@ TEST(FaissQueryIndexWithFilterTest, WhenFilterIsSelective_ThenFindsNearestAccept
     NiceMock<test_util::MockJNIUtil> mockJNIUtil;
     const int numQueries = 50;
     int found = 0;
+    int searched = 0;
     for (int i = 0; i < numQueries; i++) {
         std::vector<float> query = test_util::RandomVectors(dim, 1, randomDataMin, randomDataMax);
         const auto resultIds = ToIdsAndFree(reinterpret_cast<std::vector<std::pair<int, float> *> *>(
@@ -1109,7 +1110,12 @@ TEST(FaissQueryIndexWithFilterTest, WhenFilterIsSelective_ThenFindsNearestAccept
                                                               reinterpret_cast<jlong>(&createdIndexWithData),
                                                               reinterpret_cast<jfloatArray>(&query), k, nullptr,
                                                               reinterpret_cast<jlongArray>(&filterIds), BATCH_FILTER_TYPE, nullptr)));
+        if (resultIds.empty()) {
+            // Gave up after more distances than the filter has ids: k-NN then searches the filter exactly
+            continue;
+        }
         ASSERT_EQ(k, resultIds.size());
+        searched++;
 
         std::vector<std::pair<float, faiss::idx_t>> exact;
         for (const auto id : filterIds) {
@@ -1125,7 +1131,32 @@ TEST(FaissQueryIndexWithFilterTest, WhenFilterIsSelective_ThenFindsNearestAccept
         }
     }
     // The search that counted rejected ids toward efSearch found about 0.8 of them here
-    ASSERT_GE(found, 0.95 * k * numQueries);
+    ASSERT_GE(found, 0.95 * k * searched);
+}
+
+// A filtered search that computes more distances than the filter has ids gives up without results, like Lucene's visit
+// limit, so k-NN falls back to exact search over the filter.
+TEST(FaissQueryIndexWithFilterTest, WhenSearchVisitsMoreIdsThanFilterHas_ThenReturnsNoResults) {
+    faiss::idx_t numIds = 2000;
+    int dim = 16;
+    std::vector<faiss::idx_t> ids = test_util::Range(numIds);
+    std::vector<float> vectors = test_util::RandomVectors(dim, numIds, randomDataMin, randomDataMax);
+    std::unique_ptr<faiss::Index> createdIndex(test_util::FaissCreateIndex(dim, "HNSW16,Flat", faiss::METRIC_L2));
+    auto createdIndexWithData = test_util::FaissAddData(createdIndex.get(), ids, vectors);
+
+    // 8 filtered ids: expanding the first level 0 node already computes more distances than that
+    std::vector<faiss::idx_t> filterIds = {3, 250, 500, 750, 1000, 1250, 1500, 1750};
+    NiceMock<JNIEnv> jniEnv;
+    NiceMock<test_util::MockJNIUtil> mockJNIUtil;
+    for (int i = 0; i < 10; i++) {
+        std::vector<float> query = test_util::RandomVectors(dim, 1, randomDataMin, randomDataMax);
+        const auto resultIds = ToIdsAndFree(reinterpret_cast<std::vector<std::pair<int, float> *> *>(
+                knn_jni::faiss_wrapper::QueryIndex_WithFilter(&mockJNIUtil, &jniEnv,
+                                                              reinterpret_cast<jlong>(&createdIndexWithData),
+                                                              reinterpret_cast<jfloatArray>(&query), 5, nullptr,
+                                                              reinterpret_cast<jlongArray>(&filterIds), BATCH_FILTER_TYPE, nullptr)));
+        ASSERT_TRUE(resultIds.empty());
+    }
 }
 
 //Test for a bug reported in https://github.com/opensearch-project/k-NN/issues/1435
@@ -1186,8 +1217,9 @@ TEST(FaissQueryIndexWithFilterTest1435, BasicAssertions) {
                                 reinterpret_cast<jfloatArray>(&query), k, nullptr,
                                 reinterpret_cast<jlongArray>(&bitmap), 0, nullptr)));
 
+        // With 9 filtered ids the search gives up after 9 distances and returns nothing (k-NN searches a filter this
+        // small exactly anyway), so this checks that a bitmap shorter than the ids is read safely.
         ASSERT_TRUE(results->size() <= filterIds.size());
-        ASSERT_TRUE(results->size() > 0);
         for (const auto& pairPtr : *results) {
             auto it = filterIdSet.find(pairPtr->first);
             ASSERT_NE(it, filterIdSet.end());

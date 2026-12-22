@@ -85,6 +85,19 @@ static int resolveHNSWEfSearch(JNIEnv *env, knn_jni::JNIUtilInterface *jniUtil,
     return std::max(efSearch, k);
 }
 
+// Number of doc ids a filter accepts. Filtered HNSW search gives up after this many distance computations, like Lucene's
+// visit limit, and returns no results so the query falls back to exact search over the filter.
+static size_t CountFilterIds(const jlong* filterIds, int filterIdsLength, jint filterIdsType) {
+    if (filterIdsType != BITMAP) {
+        return filterIdsLength;
+    }
+    size_t count = 0;
+    for (int i = 0; i < filterIdsLength; ++i) {
+        count += __builtin_popcountll(static_cast<uint64_t>(filterIds[i]));
+    }
+    return count;
+}
+
 // Train an index with data provided
 void InternalTrainIndex(faiss::Index * index, faiss::idx_t n, const float* x);
 
@@ -819,6 +832,7 @@ jobjectArray knn_jni::faiss_wrapper::QueryIndex_WithFilter(knn_jni::JNIUtilInter
             // Query param efsearch supersedes ef_search provided during index setting.
             hnswParams.efSearch = resolveHNSWEfSearch(env, jniUtil, methodParams, hnswReader->hnsw.efSearch, kJ);
             hnswParams.sel = idSelector.get();
+            hnswParams.visit_limit = CountFilterIds(filteredIdsArray, filterIdsLength, filterIdsTypeJ);
             if (parentIdsJ != nullptr) {
                 idGrouper = buildIDGrouperBitmap(jniUtil, env, parentIdsJ, &idGrouperBitmap);
                 hnswParams.grp = idGrouper.get();
@@ -944,6 +958,7 @@ jobjectArray knn_jni::faiss_wrapper::QueryBinaryIndex_WithFilter(knn_jni::JNIUti
             // Query param efsearch supersedes ef_search provided during index setting.
             hnswParams.efSearch = resolveHNSWEfSearch(env, jniUtil, methodParams, hnswReader->hnsw.efSearch, kJ);
             hnswParams.sel = idSelector.get();
+            hnswParams.visit_limit = CountFilterIds(filteredIdsArray, filterIdsLength, filterIdsTypeJ);
             if (parentIdsJ != nullptr) {
                 idGrouper = buildIDGrouperBitmap(jniUtil, env, parentIdsJ, &idGrouperBitmap);
                 hnswParams.grp = idGrouper.get();

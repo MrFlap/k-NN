@@ -1,0 +1,86 @@
+From 25d35633e1bf426e93edb788c33adeb7a1691b6c Mon Sep 17 00:00:00 2001
+From: Andrew Klepchick <aklepchi@amazon.com>
+Date: Tue, 22 Dec 2026 22:44:55 +0000
+Subject: [PATCH] Add a visit limit to filtered HNSW search
+
+With SearchParametersHNSW::visit_limit set, a filtered level 0 search
+that computes more than visit_limit distances stops and returns no
+results, like Lucene's visitLimit. Set to the filter cardinality, it
+gives up on the graph once the search costs more than scoring every
+accepted id, and the caller can do that exact search instead.
+
+Signed-off-by: Andrew Klepchick <aklepchi@amazon.com>
+---
+ faiss/impl/HNSW.cpp | 14 ++++++++++++--
+ faiss/impl/HNSW.h   |  4 ++++
+ 2 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
+index bdd56c8b4..de1c630d8 100644
+--- a/faiss/impl/HNSW.cpp
++++ b/faiss/impl/HNSW.cpp
+@@ -603,7 +603,8 @@ static int search_from_candidates_filtered(
+         VisitedTable& vt,
+         HNSWStats& stats,
+         int nres_in,
+-        const IDSelector* sel) {
++        const IDSelector* sel,
++        size_t visit_limit) {
+     using DistId = std::pair<float, HNSW::storage_idx_t>;
+     const size_t ef = candidates.n;
+     std::priority_queue<DistId> results; // accepted only, worst on top
+@@ -684,6 +685,13 @@ static int search_from_candidates_filtered(
+             ndis += 1;
+         }
+         nstep++;
++        if (visit_limit > 0 && size_t(ndis) > visit_limit) {
++            // Like Lucene's visitLimit: give up on the graph, without results
++            stats.n1++;
++            stats.ndis += ndis;
++            stats.nhops += nstep;
++            return nres_in;
++        }
+     }
+ 
+     int nres = nres_in;
+@@ -724,11 +732,13 @@ int search_from_candidates(
+     bool do_dis_check = hnsw.check_relative_distance;
+     int efSearch = hnsw.efSearch;
+     const IDSelector* sel = nullptr;
++    size_t visit_limit = 0;
+     if (params) {
+         if (const SearchParametersHNSW* hnsw_params =
+                     dynamic_cast<const SearchParametersHNSW*>(params)) {
+             do_dis_check = hnsw_params->check_relative_distance;
+             efSearch = hnsw_params->efSearch;
++            visit_limit = hnsw_params->visit_limit;
+         }
+         sel = params->sel;
+     }
+@@ -739,7 +749,7 @@ int search_from_candidates(
+          dynamic_cast<GroupedHeapBlockResultHandler<C>::SingleResultHandler*>(
+                  &res))) {
+         return search_from_candidates_filtered(
+-                hnsw, qdis, res, candidates, vt, stats, nres_in, sel);
++                hnsw, qdis, res, candidates, vt, stats, nres_in, sel, visit_limit);
+     }
+ 
+     C::T threshold = res.threshold;
+diff --git a/faiss/impl/HNSW.h b/faiss/impl/HNSW.h
+index 33c48c9f1..75364921c 100644
+--- a/faiss/impl/HNSW.h
++++ b/faiss/impl/HNSW.h
+@@ -48,6 +48,10 @@ struct SearchParametersHNSW : SearchParameters {
+     int efSearch = 16;
+     bool check_relative_distance = true;
+     bool bounded_queue = true;
++    /// filtered search (sel set) returns no results once it computes more
++    /// than this many level 0 distances, so the caller can search the
++    /// accepted ids exactly instead (0 = no limit)
++    size_t visit_limit = 0;
+ 
+     ~SearchParametersHNSW() {}
+ };
+-- 
+2.47.3
+
