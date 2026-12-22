@@ -1,0 +1,170 @@
+From 74925abf7e0ec71e7f7b20f4889ee942693d3e76 Mon Sep 17 00:00:00 2001
+From: Andrew Klepchick <aklepchi@amazon.com>
+Date: Tue, 22 Dec 2026 22:44:21 +0000
+Subject: [PATCH] Search filtered HNSW level 0 with an accepted-only result
+ queue
+
+search_from_candidates pushes every visited node into the efSearch sized
+candidate heap, whether or not the IDSelector accepts it, and stops once
+efSearch processed distances are below the next candidate. A filter that
+accepts a fraction of the docs therefore only examines about that fraction
+of efSearch accepted ids. When a selector is set on a top-k search, search
+level 0 like Lucene's HnswGraphSearcher instead: only accepted ids enter
+the result queue of max(efSearch, k), visited nodes go to an unbounded
+candidate queue, and the search stops when the best candidate is farther
+than the worst result of a full result queue. Unfiltered and range
+searches are unchanged.
+
+Signed-off-by: Andrew Klepchick <aklepchi@amazon.com>
+---
+ faiss/impl/HNSW.cpp | 127 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 127 insertions(+)
+
+diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
+index bc6c7da57..bdd56c8b4 100644
+--- a/faiss/impl/HNSW.cpp
++++ b/faiss/impl/HNSW.cpp
+@@ -588,6 +588,124 @@ void HNSW::add_with_locks(
+ using MinimaxHeap = HNSW::MinimaxHeap;
+ using Node = HNSW::Node;
+ using C = HNSW::C;
++/** Level-0 search for a filtered query with Lucene HnswGraphSearcher
++ * semantics. Only ids accepted by sel enter the result queue, which holds the
++ * best candidates.n of them, and every visited node can still be expanded from
++ * an unbounded candidate queue. The search stops when the best remaining
++ * candidate is farther than the worst result of a full result queue. The
++ * default search instead counts rejected nodes toward efSearch, so it only
++ * examines about efSearch * selectivity accepted ids. */
++static int search_from_candidates_filtered(
++        const HNSW& hnsw,
++        DistanceComputer& qdis,
++        ResultHandler<C>& res,
++        MinimaxHeap& candidates,
++        VisitedTable& vt,
++        HNSWStats& stats,
++        int nres_in,
++        const IDSelector* sel) {
++    using DistId = std::pair<float, HNSW::storage_idx_t>;
++    const size_t ef = candidates.n;
++    std::priority_queue<DistId> results; // accepted only, worst on top
++    std::priority_queue<DistId, std::vector<DistId>, std::greater<DistId>>
++            to_visit; // best on top
++    float bound = std::numeric_limits<float>::infinity();
++
++    auto add = [&](HNSW::storage_idx_t v, float d) {
++        if (d >= bound) {
++            return;
++        }
++        to_visit.emplace(d, v);
++        if (sel->is_member(v)) {
++            results.emplace(d, v);
++            if (results.size() > ef) {
++                results.pop();
++            }
++            if (results.size() >= ef) {
++                bound = results.top().first;
++            }
++        }
++    };
++
++    for (int i = 0; i < candidates.size(); i++) {
++        HNSW::storage_idx_t v1 = candidates.ids[i];
++        FAISS_ASSERT(v1 >= 0);
++        vt.set(v1);
++        add(v1, candidates.dis[i]);
++    }
++
++    int ndis = 0;
++    int nstep = 0;
++    HNSW::storage_idx_t saved_j[4];
++    while (!to_visit.empty() && to_visit.top().first <= bound) {
++        const HNSW::storage_idx_t v0 = to_visit.top().second;
++        to_visit.pop();
++
++        size_t begin, end;
++        hnsw.neighbor_range(v0, 0, &begin, &end);
++        size_t jmax = begin;
++        for (size_t j = begin; j < end; j++) {
++            int v1 = hnsw.neighbors[j];
++            if (v1 < 0) {
++                break;
++            }
++            prefetch_L2(vt.visited.data() + v1);
++            jmax += 1;
++        }
++
++        int counter = 0;
++        for (size_t j = begin; j < jmax; j++) {
++            int v1 = hnsw.neighbors[j];
++            if (vt.get(v1)) {
++                continue;
++            }
++            vt.set(v1);
++            saved_j[counter++] = v1;
++            if (counter == 4) {
++                float dis[4];
++                qdis.distances_batch_4(
++                        saved_j[0],
++                        saved_j[1],
++                        saved_j[2],
++                        saved_j[3],
++                        dis[0],
++                        dis[1],
++                        dis[2],
++                        dis[3]);
++                for (int id4 = 0; id4 < 4; id4++) {
++                    add(saved_j[id4], dis[id4]);
++                }
++                ndis += 4;
++                counter = 0;
++            }
++        }
++        for (int icnt = 0; icnt < counter; icnt++) {
++            add(saved_j[icnt], qdis(saved_j[icnt]));
++            ndis += 1;
++        }
++        nstep++;
++    }
++
++    int nres = nres_in;
++    C::T threshold = res.threshold;
++    while (!results.empty()) {
++        const DistId top = results.top();
++        results.pop();
++        if (top.first < threshold && res.add_result(top.first, top.second)) {
++            threshold = res.threshold;
++            nres += 1;
++        }
++    }
++
++    stats.n1++;
++    if (to_visit.empty()) {
++        stats.n2++;
++    }
++    stats.ndis += ndis;
++    stats.nhops += nstep;
++    return nres;
++}
++
+ /** Do a BFS on the candidates list */
+ int search_from_candidates(
+         const HNSW& hnsw,
+@@ -614,6 +732,15 @@ int search_from_candidates(
+         }
+         sel = params->sel;
+     }
++    // Top-k searches only: a range search keeps every accepted id it visits
++    // within the radius, so it is not bounded by a result queue
++    if (sel && level == 0 &&
++        (dynamic_cast<HeapBlockResultHandler<C>::SingleResultHandler*>(&res) ||
++         dynamic_cast<GroupedHeapBlockResultHandler<C>::SingleResultHandler*>(
++                 &res))) {
++        return search_from_candidates_filtered(
++                hnsw, qdis, res, candidates, vt, stats, nres_in, sel);
++    }
+ 
+     C::T threshold = res.threshold;
+     for (int i = 0; i < candidates.size(); i++) {
+-- 
+2.47.3
+

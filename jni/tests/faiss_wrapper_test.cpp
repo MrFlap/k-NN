@@ -11,6 +11,8 @@
 
 #include "faiss_wrapper.h"
 
+#include <algorithm>
+#include <unordered_set>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -23,6 +25,7 @@
 #include "faiss/IndexIVFFlat.h"
 #include "faiss/IndexBinaryIVF.h"
 #include "faiss/index_factory.h"
+#include "faiss/utils/distances.h"
 #include "faiss/invlists/BlockInvertedLists.h"
 #include "mocks/faiss_index_service_mock.h"
 #include "native_stream_support_util.h"
@@ -974,6 +977,8 @@ TEST(FaissQueryIndexTest, WhenKGreaterThanEfSearch_ThenEfSearchRaisedToK) {
     largerEfSearchParams[knn_jni::EF_SEARCH] = reinterpret_cast<jobject>(const_cast<int *>(&largerEfSearch));
     std::unordered_map<std::string, jobject> smallerEfSearchParams;
     smallerEfSearchParams[knn_jni::EF_SEARCH] = reinterpret_cast<jobject>(const_cast<int *>(&indexEfSearch));
+    std::unordered_map<std::string, jobject> kEfSearchParams;
+    kEfSearchParams[knn_jni::EF_SEARCH] = reinterpret_cast<jobject>(const_cast<int *>(&k));
 
     for (int i = 0; i < 10; i++) {
         std::vector<float> query = test_util::RandomVectors(dim, 1, randomDataMin, randomDataMax);
@@ -993,14 +998,22 @@ TEST(FaissQueryIndexTest, WhenKGreaterThanEfSearch_ThenEfSearchRaisedToK) {
                                                    reinterpret_cast<jobject>(&smallerEfSearchParams), nullptr)));
         ASSERT_EQ(expectedIds, resultIds);
 
-        // Same with a filter that accepts every id, which goes through the filtered search path.
+        // Same with a filter that accepts every id, which goes through the filtered search path. That path keeps only
+        // accepted ids in its result queue, so compare it with itself at an explicit ef_search of k.
         std::vector<faiss::idx_t> filterIds = ids;
+        const auto expectedFilteredIds = ToIdsAndFree(reinterpret_cast<std::vector<std::pair<int, float> *> *>(
+                knn_jni::faiss_wrapper::QueryIndex_WithFilter(&mockJNIUtil, &jniEnv,
+                                                              reinterpret_cast<jlong>(&createdIndexWithData),
+                                                              reinterpret_cast<jfloatArray>(&query), k,
+                                                              reinterpret_cast<jobject>(&kEfSearchParams),
+                                                              reinterpret_cast<jlongArray>(&filterIds), BATCH_FILTER_TYPE, nullptr)));
+        ASSERT_EQ(k, expectedFilteredIds.size());
         resultIds = ToIdsAndFree(reinterpret_cast<std::vector<std::pair<int, float> *> *>(
                 knn_jni::faiss_wrapper::QueryIndex_WithFilter(&mockJNIUtil, &jniEnv,
                                                               reinterpret_cast<jlong>(&createdIndexWithData),
                                                               reinterpret_cast<jfloatArray>(&query), k, nullptr,
                                                               reinterpret_cast<jlongArray>(&filterIds), BATCH_FILTER_TYPE, nullptr)));
-        ASSERT_EQ(expectedIds, resultIds);
+        ASSERT_EQ(expectedFilteredIds, resultIds);
 
         // Query time ef_search larger than k is kept as-is.
         resultIds = ToIdsAndFree(reinterpret_cast<std::vector<std::pair<int, float> *> *>(
@@ -1030,6 +1043,8 @@ TEST(FaissQueryBinaryIndexTest, WhenKGreaterThanEfSearch_ThenEfSearchRaisedToK) 
     NiceMock<test_util::MockJNIUtil> mockJNIUtil;
 
     const int k = 200;
+    std::unordered_map<std::string, jobject> kEfSearchParams;
+    kEfSearchParams[knn_jni::EF_SEARCH] = reinterpret_cast<jobject>(const_cast<int *>(&k));
     for (int i = 0; i < 10; i++) {
         std::vector<uint8_t> query;
         for (int j = 0; j < dim / 8; j++) {
@@ -1046,15 +1061,71 @@ TEST(FaissQueryBinaryIndexTest, WhenKGreaterThanEfSearch_ThenEfSearchRaisedToK) 
                                                                     nullptr, 0, nullptr)));
         ASSERT_EQ(expectedIds, resultIds);
 
-        // Filtered search path.
+        // Filtered search path, which keeps only accepted ids in its result queue: compare it with itself at an
+        // explicit ef_search of k.
         std::vector<faiss::idx_t> filterIds = ids;
+        const auto expectedFilteredIds = ToIdsAndFree(reinterpret_cast<std::vector<std::pair<int, float> *> *>(
+                knn_jni::faiss_wrapper::QueryBinaryIndex_WithFilter(&mockJNIUtil, &jniEnv,
+                                                                    reinterpret_cast<jlong>(&createdIndexWithData),
+                                                                    reinterpret_cast<jbyteArray>(&query), k,
+                                                                    reinterpret_cast<jobject>(&kEfSearchParams),
+                                                                    reinterpret_cast<jlongArray>(&filterIds), BATCH_FILTER_TYPE, nullptr)));
+        ASSERT_EQ(k, expectedFilteredIds.size());
         resultIds = ToIdsAndFree(reinterpret_cast<std::vector<std::pair<int, float> *> *>(
                 knn_jni::faiss_wrapper::QueryBinaryIndex_WithFilter(&mockJNIUtil, &jniEnv,
                                                                     reinterpret_cast<jlong>(&createdIndexWithData),
                                                                     reinterpret_cast<jbyteArray>(&query), k, nullptr,
                                                                     reinterpret_cast<jlongArray>(&filterIds), BATCH_FILTER_TYPE, nullptr)));
-        ASSERT_EQ(expectedIds, resultIds);
+        ASSERT_EQ(expectedFilteredIds, resultIds);
     }
+}
+
+// Faiss counted ids the filter rejects toward efSearch, so a selective filter examined about efSearch * selectivity
+// accepted ids and recall dropped. See https://github.com/opensearch-project/k-NN/issues/3606
+TEST(FaissQueryIndexWithFilterTest, WhenFilterIsSelective_ThenFindsNearestAcceptedIds) {
+    faiss::idx_t numIds = 2000;
+    int dim = 16;
+    std::vector<faiss::idx_t> ids = test_util::Range(numIds);
+    std::vector<float> vectors = test_util::RandomVectors(dim, numIds, randomDataMin, randomDataMax);
+    std::unique_ptr<faiss::Index> createdIndex(test_util::FaissCreateIndex(dim, "HNSW16,Flat", faiss::METRIC_L2));
+    auto createdIndexWithData = test_util::FaissAddData(createdIndex.get(), ids, vectors);
+    const int k = 20;
+    dynamic_cast<faiss::IndexHNSW *>(createdIndex.get())->hnsw.efSearch = k;
+
+    // Every 4th id
+    std::vector<faiss::idx_t> filterIds;
+    for (faiss::idx_t id = 0; id < numIds; id += 4) {
+        filterIds.push_back(id);
+    }
+
+    NiceMock<JNIEnv> jniEnv;
+    NiceMock<test_util::MockJNIUtil> mockJNIUtil;
+    const int numQueries = 50;
+    int found = 0;
+    for (int i = 0; i < numQueries; i++) {
+        std::vector<float> query = test_util::RandomVectors(dim, 1, randomDataMin, randomDataMax);
+        const auto resultIds = ToIdsAndFree(reinterpret_cast<std::vector<std::pair<int, float> *> *>(
+                knn_jni::faiss_wrapper::QueryIndex_WithFilter(&mockJNIUtil, &jniEnv,
+                                                              reinterpret_cast<jlong>(&createdIndexWithData),
+                                                              reinterpret_cast<jfloatArray>(&query), k, nullptr,
+                                                              reinterpret_cast<jlongArray>(&filterIds), BATCH_FILTER_TYPE, nullptr)));
+        ASSERT_EQ(k, resultIds.size());
+
+        std::vector<std::pair<float, faiss::idx_t>> exact;
+        for (const auto id : filterIds) {
+            exact.emplace_back(faiss::fvec_L2sqr(query.data(), vectors.data() + id * dim, dim), id);
+        }
+        std::partial_sort(exact.begin(), exact.begin() + k, exact.end());
+        std::unordered_set<faiss::idx_t> expected;
+        for (int j = 0; j < k; j++) {
+            expected.insert(exact[j].second);
+        }
+        for (const auto id : resultIds) {
+            found += expected.count(id);
+        }
+    }
+    // The search that counted rejected ids toward efSearch found about 0.8 of them here
+    ASSERT_GE(found, 0.95 * k * numQueries);
 }
 
 //Test for a bug reported in https://github.com/opensearch-project/k-NN/issues/1435
