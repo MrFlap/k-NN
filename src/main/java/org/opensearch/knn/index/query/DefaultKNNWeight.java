@@ -14,6 +14,8 @@ import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Version;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.common.xcontent.json.JsonXContent;
+import org.opensearch.knn.common.FieldInfoExtractor;
+import org.opensearch.knn.common.LeafReaderUtil;
 import org.opensearch.knn.index.SpaceType;
 import org.opensearch.knn.index.VectorDataType;
 import org.opensearch.knn.index.codec.util.KNNCodecUtil;
@@ -33,7 +35,9 @@ import java.util.concurrent.ExecutionException;
 
 import org.apache.lucene.util.BitSet;
 
+import static org.opensearch.knn.common.KNNConstants.KNN_ENGINE;
 import static org.opensearch.knn.common.KNNConstants.METHOD_PARAMETER_EF_SEARCH;
+import static org.opensearch.knn.common.KNNConstants.MODEL_ID;
 import static org.opensearch.knn.common.KNNConstants.PARAMETERS;
 import static org.opensearch.knn.index.util.IndexUtil.getParametersAtLoading;
 import static org.opensearch.knn.plugin.stats.KNNCounter.GRAPH_QUERY_ERRORS;
@@ -44,6 +48,10 @@ import static org.opensearch.knn.plugin.stats.KNNCounter.GRAPH_QUERY_ERRORS;
  */
 @Log4j2
 public class DefaultKNNWeight extends KNNWeight {
+    // Filtered Faiss HNSW computes about 7 to 11 distances per unit of ef_search, so exact search over the filter
+    // is cheaper once ef_search exceeds a tenth of the filter cardinality
+    static final int FILTERED_DISTANCES_PER_EF_SEARCH = 10;
+
     private final NativeMemoryCacheManager nativeMemoryCacheManager;
 
     public DefaultKNNWeight(KNNQuery query, float boost, Weight filterWeight) {
@@ -182,6 +190,38 @@ public class DefaultKNNWeight extends KNNWeight {
         TopDocs topDocs = collector.topDocs();
         addExplainIfRequired(results, knnEngine, spaceType);
         return topDocs;
+    }
+
+    @Override
+    protected boolean isFilteredAnnSearchCostlierThanExact(final LeafReaderContext context, final int filterCardinality, final int k) {
+        final SegmentReader reader = LeafReaderUtil.tryGetSegmentReader(context.reader());
+        // ANN of a filter that matches every doc is not filtered, and radial search has no k to scale ef_search by
+        if (reader == null || k <= 0 || knnQuery.getRadius() != null || filterCardinality >= reader.maxDoc()) {
+            return false;
+        }
+        final FieldInfo fieldInfo = FieldInfoExtractor.getFieldInfo(reader, knnQuery.getField());
+        if (fieldInfo == null
+            || fieldInfo.getAttribute(MODEL_ID) != null
+            || KNNEngine.getEngine(fieldInfo.attributes().getOrDefault(KNN_ENGINE, KNNEngine.DEFAULT.getName())) != KNNEngine.FAISS) {
+            return false;
+        }
+        return isExactSearchCheaperThanFilteredAnn(knnQuery.getMethodParameters(), fieldInfo, k, filterCardinality, reader.maxDoc());
+    }
+
+    /**
+     * Whether the ef_search a filtered Faiss HNSW search would use, after {@link #scaleEfSearchForFilter}, is large
+     * enough that scoring every filtered doc computes fewer distances.
+     */
+    static boolean isExactSearchCheaperThanFilteredAnn(
+        final Map<String, ?> methodParameters,
+        final FieldInfo fieldInfo,
+        final int k,
+        final int cardinality,
+        final int maxDoc
+    ) {
+        final Map<String, ?> scaled = scaleEfSearchForFilter(methodParameters, fieldInfo, k, cardinality, maxDoc);
+        final Object efSearch = scaled == null ? null : scaled.get(METHOD_PARAMETER_EF_SEARCH);
+        return efSearch != null && ((Number) efSearch).longValue() * FILTERED_DISTANCES_PER_EF_SEARCH > cardinality;
     }
 
     /**

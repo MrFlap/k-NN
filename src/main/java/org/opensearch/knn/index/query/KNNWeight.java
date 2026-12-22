@@ -379,7 +379,7 @@ public abstract class KNNWeight extends Weight {
          * . Hence, if filtered results are less than K and filter query is present we should shift to exact search.
          * This improves the recall.
          */
-        if (isFilteredExactSearchPreferred(filterCardinality)) {
+        if (isFilteredExactSearchPreferred(context, filterCardinality, k)) {
             final TopDocs result = doExactSearch(context, new BitSetIterator(filterBitSet, filterCardinality), filterCardinality, k);
             return new PerLeafResult(
                 filterWeight == null ? null : filterBitSet,
@@ -695,7 +695,7 @@ public abstract class KNNWeight extends Weight {
         return -score + 1;
     }
 
-    private boolean isFilteredExactSearchPreferred(final int filterIdsCount) {
+    private boolean isFilteredExactSearchPreferred(final LeafReaderContext context, final int filterIdsCount, final int k) {
         if (filterWeight == null) {
             return false;
         }
@@ -720,7 +720,16 @@ public abstract class KNNWeight extends Weight {
          * TODO we can have a different MAX_DISTANCE_COMPUTATIONS for binary index as computation cost for binary index
          * is cheaper than computation cost for non binary vector
          */
-        return isMaxDistCompGreaterThanEstimatedDistComp(filterIdsCount);
+        return isMaxDistCompGreaterThanEstimatedDistComp(filterIdsCount)
+            || isFilteredAnnSearchCostlierThanExact(context, filterIdsCount, k);
+    }
+
+    /**
+     * Whether a filtered ANN search of this leaf is expected to compute more distances than an exact search over the
+     * filtered docs. Only consulted when no exact search threshold is set for the index.
+     */
+    protected boolean isFilteredAnnSearchCostlierThanExact(final LeafReaderContext context, final int filterCardinality, final int k) {
+        return false;
     }
 
     private boolean isMaxDistCompGreaterThanEstimatedDistComp(int filterDocsCardinality) {

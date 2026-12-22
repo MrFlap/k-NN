@@ -194,6 +194,82 @@ public class KNNWeightTests extends KNNWeightTestCase {
         );
     }
 
+    public void testIsExactSearchCheaperThanFilteredAnn() {
+        final FieldInfo hnswField = mock(FieldInfo.class);
+        when(hnswField.attributes()).thenReturn(
+            Map.of(PARAMETERS, "{\"name\":\"hnsw\",\"parameters\":{\"ef_search\":256,\"ef_construction\":128,\"m\":16}}")
+        );
+        final FieldInfo ivfField = mock(FieldInfo.class);
+        when(ivfField.attributes()).thenReturn(Map.of(PARAMETERS, "{\"name\":\"ivf\",\"parameters\":{\"nlist\":4,\"nprobes\":2}}"));
+
+        // 1% filter: ef_search is raised to 100 / 0.01 = 10000, and 10 * 10000 > 10000 filtered docs
+        assertTrue(DefaultKNNWeight.isExactSearchCheaperThanFilteredAnn(null, hnswField, 100, 10_000, 1_000_000));
+        // 5% filter: ef_search 2000, and 10 * 2000 < 50000 filtered docs
+        assertFalse(DefaultKNNWeight.isExactSearchCheaperThanFilteredAnn(null, hnswField, 100, 50_000, 1_000_000));
+        // A query ef_search that is not raised still counts
+        assertTrue(
+            DefaultKNNWeight.isExactSearchCheaperThanFilteredAnn(Map.of(METHOD_PARAMETER_EF_SEARCH, 2_000), hnswField, 10, 19_999, 20_000)
+        );
+        // Exactly a tenth of the cardinality stays on ANN, one more doc of ef_search goes exact
+        assertFalse(
+            DefaultKNNWeight.isExactSearchCheaperThanFilteredAnn(Map.of(METHOD_PARAMETER_EF_SEARCH, 100), hnswField, 10, 1_000, 10_000)
+        );
+        assertTrue(
+            DefaultKNNWeight.isExactSearchCheaperThanFilteredAnn(Map.of(METHOD_PARAMETER_EF_SEARCH, 100), hnswField, 10, 999, 10_000)
+        );
+        // No ef_search to compare: stays on ANN
+        assertFalse(DefaultKNNWeight.isExactSearchCheaperThanFilteredAnn(null, ivfField, 10, 100, 10_000));
+    }
+
+    public void testSearchLeaf_whenFilteredEfSearchExceedsTenthOfCardinality_thenExactSearch() throws IOException {
+        try (
+            MockedStatic<FieldInfoExtractor> fieldInfoExtractorMockedStatic = mockStatic(FieldInfoExtractor.class);
+            MockedStatic<BitSet> bitSetMockedStatic = Mockito.mockStatic(BitSet.class)
+        ) {
+            final ExactSearcher mockedExactSearcher = mock(ExactSearcher.class);
+            KNNWeight.initialize(null, mockedExactSearcher);
+            final int maxDoc = 1_000_000;
+            final int cardinality = 2_000;
+            final LeafReaderContext leafReaderContext = mock(LeafReaderContext.class);
+            final SegmentReader reader = mockSegmentReader();
+            when(leafReaderContext.reader()).thenReturn(reader);
+            when(reader.maxDoc()).thenReturn(maxDoc);
+            when(reader.getLiveDocs()).thenReturn(mock(Bits.class));
+
+            final Weight filterQueryWeight = mock(Weight.class);
+            final Scorer filterScorer = mock(Scorer.class);
+            when(filterQueryWeight.scorer(leafReaderContext)).thenReturn(filterScorer);
+            when(filterScorer.iterator()).thenReturn(DocIdSetIterator.all(cardinality));
+            final BitSet filteredBitSet = mock(BitSet.class);
+            when(filteredBitSet.cardinality()).thenReturn(cardinality);
+            bitSetMockedStatic.when(() -> BitSet.of(any(FilteredDocIdSetIterator.class), eq(maxDoc))).thenReturn(filteredBitSet);
+
+            // 2000 * 2048 distance computations is above MAX_DISTANCE_COMPUTATIONS, so only the ef_search rule applies
+            final KNNQuery mockKnnQuery = mock(KNNQuery.class);
+            when(mockKnnQuery.getQueryDimension()).thenReturn(2048);
+            when(mockKnnQuery.getField()).thenReturn(FIELD_NAME);
+            when(mockKnnQuery.getK()).thenReturn(10);
+            when(mockKnnQuery.getRadius()).thenReturn(null);
+            when(mockKnnQuery.getIndexName()).thenReturn(INDEX_NAME);
+            knnSettingsMockedStatic.when(() -> KNNSettings.getFilteredExactSearchThreshold(INDEX_NAME)).thenReturn(-1);
+
+            final FieldInfo fieldInfo = mock(FieldInfo.class);
+            when(fieldInfo.attributes()).thenReturn(
+                Map.of(KNN_ENGINE, KNNEngine.FAISS.getName(), PARAMETERS, "{\"name\":\"hnsw\",\"parameters\":{\"ef_search\":100}}")
+            );
+            fieldInfoExtractorMockedStatic.when(() -> FieldInfoExtractor.getFieldInfo(reader, FIELD_NAME)).thenReturn(fieldInfo);
+            when(mockedExactSearcher.searchLeaf(eq(leafReaderContext), any())).thenReturn(buildTopDocs(DOC_ID_TO_SCORES));
+
+            // ef_search is raised to min(10 / 0.002, 2000) = 2000, and 10 * 2000 > 2000 filtered docs
+            final KNNWeight knnWeight = new DefaultKNNWeight(mockKnnQuery, 1, filterQueryWeight);
+            final PerLeafResult result = knnWeight.searchLeaf(leafReaderContext, 10);
+
+            assertEquals(PerLeafResult.SearchMode.EXACT_SEARCH, result.getSearchMode());
+            verify(mockedExactSearcher).searchLeaf(eq(leafReaderContext), any());
+            jniServiceMockedStatic.verifyNoInteractions();
+        }
+    }
+
     public void testSearchUsesWrappedFieldView() throws IOException {
         final KNNQuery query = new KNNQuery(FIELD_NAME, QUERY_VECTOR, K, INDEX_NAME, null);
         final KNNWeight knnWeight = new DefaultKNNWeight(query, 1.0f, null);

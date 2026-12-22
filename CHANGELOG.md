@@ -32,6 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 * Fix model ids that can't be deleted or trained again after restoring a model index snapshot taken while models were being trained or deleted [#3664](https://github.com/opensearch-project/k-NN/pull/3664)
 * Reject the deprecated nmslib engine for new indices when it is set with the top-level `engine` mapping parameter and no `method` block [#3734](https://github.com/opensearch-project/k-NN/issues/3734)
 * Raise `ef_search` to `min(ceil(k / selectivity), cardinality)`, never lowering it, for filtered Faiss HNSW queries when memory-optimized search is off, since Faiss counts filtered-out nodes toward `ef_search` [#3606](https://github.com/opensearch-project/k-NN/issues/3606)
+* Use exact search for a segment when the raised filtered Faiss `ef_search` times 10 exceeds the filter cardinality, since the ANN search would compute more distances [#3606](https://github.com/opensearch-project/k-NN/issues/3606)
 
 ### Refactoring
 
