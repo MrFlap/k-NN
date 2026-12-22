@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 * Read prefetched ranges of Direct I/O vector data on a new read pool [#3730](https://github.com/opensearch-project/k-NN/pull/3730)
 
 ### Maintenance
+* Add regression tests that a radial (`min_score` / `max_distance`) knn query keeps a null `k` when its filter is rewritten [#TBD](https://github.com/opensearch-project/k-NN/pull/TBD)
 * Establish a separate Mend dependency baseline for the 2.19 maintenance branch [#3665](https://github.com/opensearch-project/k-NN/pull/3665).
 * Use lucene's new interface for RANDOM readadvice on HNSW search [#3676](https://github.com/opensearch-project/k-NN/pull/3676)
 * Add integ test that restores the model index onto a new cluster [#3646](https://github.com/opensearch-project/k-NN/pull/3646)

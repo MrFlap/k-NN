@@ -1798,6 +1798,58 @@ public class KNNQueryBuilderTests extends KNNTestCase {
     }
 
     @SneakyThrows
+    public void testDoRewrite_whenRadialMinScoreAndFilterRewritten_thenKStaysNull() {
+        // Radial queries carry a null k. Rewriting the filter (e.g. a range that matches all or none of a shard's
+        // docs) rebuilds the query, which must not unbox k, e.g. with an int-era `this.k == 0` check.
+        QueryBuilder filter = mock(QueryBuilder.class);
+        QueryBuilder rewrittenFilter = mock(QueryBuilder.class);
+        QueryRewriteContext context = mock(QueryRewriteContext.class);
+        when(filter.rewrite(context)).thenReturn(rewrittenFilter);
+        KNNQueryBuilder knnQueryBuilder = KNNQueryBuilder.builder()
+            .fieldName(FIELD_NAME)
+            .vector(QUERY_VECTOR)
+            .minScore(MIN_SCORE)
+            .filter(filter)
+            .build();
+
+        QueryBuilder actual = knnQueryBuilder.rewrite(context);
+
+        KNNQueryBuilder expected = KNNQueryBuilder.builder()
+            .fieldName(FIELD_NAME)
+            .vector(QUERY_VECTOR)
+            .minScore(MIN_SCORE)
+            .filter(rewrittenFilter)
+            .build();
+        assertEquals(expected, actual);
+        assertNull(((KNNQueryBuilder) actual).getK());
+    }
+
+    @SneakyThrows
+    public void testDoRewrite_whenRadialMaxDistanceAndFilterRewritten_thenKStaysNull() {
+        QueryBuilder filter = mock(QueryBuilder.class);
+        QueryBuilder rewrittenFilter = mock(QueryBuilder.class);
+        QueryRewriteContext context = mock(QueryRewriteContext.class);
+        when(filter.rewrite(context)).thenReturn(rewrittenFilter);
+        KNNQueryBuilder knnQueryBuilder = KNNQueryBuilder.builder()
+            .fieldName(FIELD_NAME)
+            .vector(QUERY_VECTOR)
+            .maxDistance(MAX_DISTANCE)
+            .filter(filter)
+            .build();
+
+        QueryBuilder actual = knnQueryBuilder.rewrite(context);
+
+        KNNQueryBuilder expected = KNNQueryBuilder.builder()
+            .fieldName(FIELD_NAME)
+            .vector(QUERY_VECTOR)
+            .maxDistance(MAX_DISTANCE)
+            .filter(rewrittenFilter)
+            .build();
+        assertEquals(expected, actual);
+        assertNull(((KNNQueryBuilder) actual).getK());
+    }
+
+    @SneakyThrows
     public void testFilter() {
         // Test for Null Case
         KNNQueryBuilder knnQueryBuilder = new KNNQueryBuilder(FIELD_NAME, QUERY_VECTOR, K);
