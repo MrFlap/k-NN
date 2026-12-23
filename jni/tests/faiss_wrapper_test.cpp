@@ -12,6 +12,7 @@
 #include "faiss_wrapper.h"
 
 #include <algorithm>
+#include <limits>
 #include <unordered_set>
 #include <vector>
 
@@ -1157,6 +1158,80 @@ TEST(FaissQueryIndexWithFilterTest, WhenSearchVisitsMoreIdsThanFilterHas_ThenRet
                                                               reinterpret_cast<jlongArray>(&filterIds), BATCH_FILTER_TYPE, nullptr)));
         ASSERT_TRUE(resultIds.empty());
     }
+}
+
+// When a few parents own most of the nearest children, ef_search children can cover fewer than k parents. The filtered
+// search has to keep the best ef_search parents, or it returns too few and k-NN runs exact search over the filter.
+TEST(FaissQueryIndexWithFilterTest, WhenParentsHaveClusteredChildren_ThenFindsNearestAcceptedParents) {
+    const int numParents = 500;
+    const int childrenPerParent = 10;
+    const int dim = 16;
+    std::vector<faiss::idx_t> ids;
+    std::vector<float> vectors;
+    std::vector<int> parentIds;
+    std::vector<faiss::idx_t> filterIds;
+    for (int parent = 0; parent < numParents; parent++) {
+        const std::vector<float> center = test_util::RandomVectors(dim, 1, randomDataMin, randomDataMax);
+        for (int child = 0; child < childrenPerParent; child++) {
+            ids.push_back(parent * (childrenPerParent + 1) + child);
+            for (const float value : center) {
+                vectors.push_back(value + test_util::RandomFloat(-1.0, 1.0));
+            }
+            if (parent % 4 != 0) {
+                filterIds.push_back(ids.back());
+            }
+        }
+        // A parent doc follows its children
+        parentIds.push_back(parent * (childrenPerParent + 1) + childrenPerParent);
+    }
+    std::unique_ptr<faiss::Index> createdIndex(test_util::FaissCreateIndex(dim, "HNSW16,Flat", faiss::METRIC_L2));
+    auto createdIndexWithData = test_util::FaissAddData(createdIndex.get(), ids, vectors);
+    const int k = 20;
+    int efSearch = 40; // the nearest 40 children belong to about 4 parents
+    std::unordered_map<std::string, jobject> methodParams;
+    methodParams[knn_jni::EF_SEARCH] = reinterpret_cast<jobject>(&efSearch);
+
+    NiceMock<JNIEnv> jniEnv;
+    NiceMock<test_util::MockJNIUtil> mockJNIUtil;
+    EXPECT_CALL(mockJNIUtil, GetJavaIntArrayLength(&jniEnv, reinterpret_cast<jintArray>(&parentIds)))
+            .WillRepeatedly(Return(parentIds.size()));
+    const int numQueries = 50;
+    int found = 0;
+    for (int i = 0; i < numQueries; i++) {
+        std::vector<float> query = test_util::RandomVectors(dim, 1, randomDataMin, randomDataMax);
+        const auto resultIds = ToIdsAndFree(reinterpret_cast<std::vector<std::pair<int, float> *> *>(
+                knn_jni::faiss_wrapper::QueryIndex_WithFilter(&mockJNIUtil, &jniEnv,
+                                                              reinterpret_cast<jlong>(&createdIndexWithData),
+                                                              reinterpret_cast<jfloatArray>(&query), k,
+                                                              reinterpret_cast<jobject>(&methodParams),
+                                                              reinterpret_cast<jlongArray>(&filterIds), BATCH_FILTER_TYPE,
+                                                              reinterpret_cast<jintArray>(&parentIds))));
+        ASSERT_EQ(k, resultIds.size());
+        std::unordered_set<int> parents;
+        for (const auto id : resultIds) {
+            ASSERT_NE(0, id / (childrenPerParent + 1) % 4);
+            parents.insert(id / (childrenPerParent + 1));
+        }
+        ASSERT_EQ(k, parents.size());
+
+        std::vector<std::pair<float, int>> exact;
+        for (int parent = 0; parent < numParents; parent++) {
+            if (parent % 4 == 0) {
+                continue;
+            }
+            float nearest = std::numeric_limits<float>::max();
+            for (int child = 0; child < childrenPerParent; child++) {
+                const float *vector = vectors.data() + (parent * childrenPerParent + child) * dim;
+                nearest = std::min(nearest, faiss::fvec_L2sqr(query.data(), vector, dim));
+            }
+            exact.emplace_back(nearest, parent);
+        }
+        std::partial_sort(exact.begin(), exact.begin() + k, exact.end());
+        for (int j = 0; j < k; j++) {
+            found += parents.count(exact[j].second);
+        }
+    }
+    ASSERT_GE(found, 0.95 * k * numQueries);
 }
 
 //Test for a bug reported in https://github.com/opensearch-project/k-NN/issues/1435

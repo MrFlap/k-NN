@@ -1,0 +1,133 @@
+From 0c78a4b4e5325eb33d21b2be3c5933a0429d0841 Mon Sep 17 00:00:00 2001
+From: Andrew Klepchick <aklepchi@amazon.com>
+Date: Wed, 23 Dec 2026 22:06:54 +0000
+Subject: [PATCH] Keep the best efSearch groups in filtered HNSW search
+
+With a grouper, the accepted-only result queue held the best efSearch ids,
+which can cover fewer than k groups when many of them share a group. The
+search then stops with fewer than k results. Hold the best efSearch groups
+by their nearest accepted id instead, reusing the grouped heap result
+handler, so the search stops at the efSearch-th best group. This is what
+Lucene's DiversifyingNearestChildrenKnnCollector does. Searches without a
+grouper are unchanged.
+
+Signed-off-by: Andrew Klepchick <aklepchi@amazon.com>
+---
+ faiss/impl/HNSW.cpp | 61 ++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 52 insertions(+), 9 deletions(-)
+
+diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
+index de1c630d8..53c9f486a 100644
+--- a/faiss/impl/HNSW.cpp
++++ b/faiss/impl/HNSW.cpp
+@@ -594,7 +594,11 @@ using C = HNSW::C;
+  * an unbounded candidate queue. The search stops when the best remaining
+  * candidate is farther than the worst result of a full result queue. The
+  * default search instead counts rejected nodes toward efSearch, so it only
+- * examines about efSearch * selectivity accepted ids. */
++ * examines about efSearch * selectivity accepted ids.
++ *
++ * With a grouper the result queue holds the best candidates.n groups by their
++ * nearest accepted id, like Lucene's DiversifyingNearestChildrenKnnCollector,
++ * so ids that share a group do not use up efSearch. */
+ static int search_from_candidates_filtered(
+         const HNSW& hnsw,
+         DistanceComputer& qdis,
+@@ -604,7 +608,8 @@ static int search_from_candidates_filtered(
+         HNSWStats& stats,
+         int nres_in,
+         const IDSelector* sel,
+-        size_t visit_limit) {
++        size_t visit_limit,
++        IDGrouper* grouper) {
+     using DistId = std::pair<float, HNSW::storage_idx_t>;
+     const size_t ef = candidates.n;
+     std::priority_queue<DistId> results; // accepted only, worst on top
+@@ -612,12 +617,28 @@ static int search_from_candidates_filtered(
+             to_visit; // best on top
+     float bound = std::numeric_limits<float>::infinity();
+ 
++    // Replaces results when there is a grouper
++    using GroupedRH = GroupedHeapBlockResultHandler<C>;
++    std::vector<float> group_dis(grouper ? ef : 0);
++    std::vector<idx_t> group_ids(grouper ? ef : 0);
++    GroupedRH group_block(1, group_dis.data(), group_ids.data(), ef, grouper);
++    GroupedRH::SingleResultHandler groups(group_block);
++    if (grouper) {
++        groups.begin(0);
++    }
++
+     auto add = [&](HNSW::storage_idx_t v, float d) {
+         if (d >= bound) {
+             return;
+         }
+         to_visit.emplace(d, v);
+-        if (sel->is_member(v)) {
++        if (!sel->is_member(v)) {
++            return;
++        }
++        if (grouper) {
++            groups.add_result(d, v);
++            bound = groups.threshold; // max float until ef groups are found
++        } else {
+             results.emplace(d, v);
+             if (results.size() > ef) {
+                 results.pop();
+@@ -687,6 +708,9 @@ static int search_from_candidates_filtered(
+         nstep++;
+         if (visit_limit > 0 && size_t(ndis) > visit_limit) {
+             // Like Lucene's visitLimit: give up on the graph, without results
++            if (grouper) {
++                groups.end();
++            }
+             stats.n1++;
+             stats.ndis += ndis;
+             stats.nhops += nstep;
+@@ -704,6 +728,13 @@ static int search_from_candidates_filtered(
+             nres += 1;
+         }
+     }
++    if (grouper) {
++        groups.end();
++        // Unused slots hold the max float, which is never below the threshold
++        for (size_t i = 0; i < ef; i++) {
++            nres += res.add_result(group_dis[i], group_ids[i]);
++        }
++    }
+ 
+     stats.n1++;
+     if (to_visit.empty()) {
+@@ -744,12 +775,24 @@ int search_from_candidates(
+     }
+     // Top-k searches only: a range search keeps every accepted id it visits
+     // within the radius, so it is not bounded by a result queue
+-    if (sel && level == 0 &&
+-        (dynamic_cast<HeapBlockResultHandler<C>::SingleResultHandler*>(&res) ||
+-         dynamic_cast<GroupedHeapBlockResultHandler<C>::SingleResultHandler*>(
+-                 &res))) {
+-        return search_from_candidates_filtered(
+-                hnsw, qdis, res, candidates, vt, stats, nres_in, sel, visit_limit);
++    if (sel && level == 0) {
++        auto* grouped = dynamic_cast<
++                GroupedHeapBlockResultHandler<C>::SingleResultHandler*>(&res);
++        if (grouped ||
++            dynamic_cast<HeapBlockResultHandler<C>::SingleResultHandler*>(
++                    &res)) {
++            return search_from_candidates_filtered(
++                    hnsw,
++                    qdis,
++                    res,
++                    candidates,
++                    vt,
++                    stats,
++                    nres_in,
++                    sel,
++                    visit_limit,
++                    grouped ? grouped->hr.id_grouper : nullptr);
++        }
+     }
+ 
+     C::T threshold = res.threshold;
+-- 
+2.47.3
+

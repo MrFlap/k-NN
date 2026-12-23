@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Bug Fixes
 * Search filtered Faiss HNSW like Lucene, keeping only accepted docs in the result queue, since Faiss counted filtered-out nodes toward `ef_search` [#3606](https://github.com/opensearch-project/k-NN/issues/3606)
 * Fall back to exact search when a filtered Faiss HNSW search computes more distances than the filter has docs, like Lucene's visit limit [#3606](https://github.com/opensearch-project/k-NN/issues/3606)
+* Keep the best `ef_search` parents instead of children in filtered nested Faiss HNSW search, so it no longer runs exact search when a few parents own most of the nearest children [#3606](https://github.com/opensearch-project/k-NN/issues/3606)
 * Back off on throttled remote build status polls instead of failing the build [#3737](https://github.com/opensearch-project/k-NN/pull/3737)
 * Re-apply the AVX512 SPR FP16 bulk similarity chunked prefetch from #3341, lost in #3190 [#3732](https://github.com/opensearch-project/k-NN/pull/3732)
 * Fix native scoring reading vectors from the wrong address when a field's vector data spans more than one mmap chunk [#3728](https://github.com/opensearch-project/k-NN/pull/3728)
